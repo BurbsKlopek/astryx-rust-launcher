@@ -605,6 +605,7 @@ impl AstryxTvApp {
         if !allow_key_overwrite || cfg.gemini_api_key.trim().is_empty() {
             cfg.gemini_api_key = self.config.gemini_api_key.clone();
         }
+        cfg.airplay_video_enabled = self.config.airplay_video_enabled;
         let cache_dir = bridge::get_cache_dir();
         cfg.sanitize(&cache_dir, &self.apps);
         self.config = cfg;
@@ -612,6 +613,8 @@ impl AstryxTvApp {
         self.gemini_web_last_id = None;
         self.pending_custom_wallpaper = None;
         self.save_config();
+        let ov_res = bridge::set_fps_overlay(self.config.show_fps_meter, self.config.overlay_flags());
+        self.fps_overlay_active = ov_res == "ON";
         self.spawn_load_weather(ctx.clone());
         self.invalidate_wallpaper();
         self.ensure_wallpaper(ctx.clone());
@@ -897,6 +900,19 @@ impl AstryxTvApp {
             match msg {
                 BgMsg::AppsLoaded(apps) => {
                     self.apps = apps;
+                    if !self.apps.is_empty()
+                        && !self.config.startup_app_pkg.is_empty()
+                        && !self
+                            .apps
+                            .iter()
+                            .any(|a| a.package_name == self.config.startup_app_pkg)
+                    {
+                        self.config.startup_app_pkg.clear();
+                        if self.config.startup_mode == StartupMode::LaunchApp {
+                            self.config.startup_mode = StartupMode::Home;
+                        }
+                        self.save_config();
+                    }
                     self.rebuild_app_lists();
                     if matches!(self.focus, FocusTarget::App(0)) && self.cached_visible.is_empty() {
                         self.focus = FocusTarget::Dock(0);
@@ -1237,6 +1253,7 @@ impl AstryxTvApp {
                     }
                 }
                 WebCmd::AskGeminiVoice(audio_bytes, mime) => {
+                    self.web_companion.release_voice_bytes(audio_bytes.len());
                     if !self.config.gemini_enabled {
                         self.show_toast("Gemini AI is disabled in Settings");
                     } else {
@@ -7483,6 +7500,7 @@ impl AstryxTvApp {
                             self.a2ui.clear_custom();
                             self.gemini_reply.clear();
                             self.gemini_last_id = None;
+                            self.gemini_web_last_id = None;
                             self.a2ui_feedback =
                                 "Cleared Gemini chat & custom surfaces".to_string();
                             self.show_toast("Cleared Gemini chat & custom surfaces");
@@ -7993,6 +8011,7 @@ impl AstryxTvApp {
                             self.a2ui.clear_custom();
                             self.gemini_reply.clear();
                             self.gemini_last_id = None;
+                            self.gemini_web_last_id = None;
                             self.a2ui_feedback = "Cleared Gemini chat & custom surfaces".to_string();
                             self.show_toast("Cleared Gemini chat & custom surfaces");
                         }
@@ -8034,6 +8053,7 @@ impl AstryxTvApp {
                             self.config.gemini_model =
                                 gemini::next_model(&self.config.gemini_model).to_string();
                             self.gemini_last_id = None;
+                            self.gemini_web_last_id = None;
                             self.save_config();
                             self.a2ui_feedback =
                                 format!("Switched Gemini model to {}", self.config.gemini_model);
@@ -8051,6 +8071,7 @@ impl AstryxTvApp {
                             self.a2ui.clear_custom();
                             self.gemini_reply.clear();
                             self.gemini_last_id = None;
+                            self.gemini_web_last_id = None;
                             self.a2ui_feedback = "Cleared Gemini chat & custom surfaces".to_string();
                         }
                     }
@@ -8128,6 +8149,7 @@ impl AstryxTvApp {
                                 this.a2ui.clear_custom();
                                 this.gemini_reply.clear();
                                 this.gemini_last_id = None;
+                                this.gemini_web_last_id = None;
                                 this.a2ui_feedback = "Cleared Gemini chat & custom surfaces".to_string();
                             }
                         });
@@ -10602,11 +10624,13 @@ impl AstryxTvApp {
                             self.show_toast("Phone Companion Server ON");
                         } else {
                             self.web_companion.stop();
+                            self.gemini_web_last_id = None;
                             self.show_toast("Phone Companion Server OFF");
                         }
                         self.save_config();
                     } else {
                         let _ = self.web_companion.rotate_token();
+                        self.gemini_web_last_id = None;
                         self.show_toast("Rotated pairing token — rescan QR code");
                     }
                 }

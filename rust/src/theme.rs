@@ -1,6 +1,6 @@
 use egui::Color32;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AstryxThemeId {
@@ -272,6 +272,31 @@ impl FocusAnimStyle {
             Self::Minimal => "Minimal",
         }
     }
+}
+
+fn sanitize_config_text(s: &str, max_chars: usize) -> String {
+    s.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_string_list(items: &[String], max_items: usize, max_chars: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        if out.len() >= max_items {
+            break;
+        }
+        let clean = sanitize_config_text(item, max_chars);
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    out
 }
 
 fn default_true() -> bool {
@@ -551,6 +576,41 @@ impl LauncherConfig {
                 self.startup_mode = StartupMode::Home;
             }
         }
+
+        self.favorites = sanitize_string_list(&self.favorites, 64, 128);
+        self.hidden_apps = sanitize_string_list(&self.hidden_apps, 256, 128);
+        self.recents = sanitize_string_list(&self.recents, 64, 128);
+        self.custom_order = sanitize_string_list(&self.custom_order, 256, 128);
+
+        let mut clean_labels = HashMap::new();
+        for (k, v) in &self.custom_labels {
+            if clean_labels.len() >= 256 {
+                break;
+            }
+            let ck = sanitize_config_text(k, 128);
+            let cv = sanitize_config_text(v, 64);
+            if !ck.is_empty() && !cv.is_empty() {
+                clean_labels.insert(ck, cv);
+            }
+        }
+        self.custom_labels = clean_labels;
+
+        let mut clean_folders = Vec::new();
+        for folder in &self.app_folders {
+            if clean_folders.len() >= 32 {
+                break;
+            }
+            let mut fname = sanitize_config_text(&folder.name, 48);
+            if fname.is_empty() {
+                fname = "Folder".to_string();
+            }
+            let pkgs = sanitize_string_list(&folder.packages, 64, 128);
+            clean_folders.push(AppFolder {
+                name: fname,
+                packages: pkgs,
+            });
+        }
+        self.app_folders = clean_folders;
     }
 
     pub fn accent(&self) -> Color32 {

@@ -11,6 +11,7 @@ android/.gradle/
 android/local.properties
 web/node_modules/
 web/dist/
+*.tsbuildinfo
 /vendor/
 
 # OS / IDE / Secrets

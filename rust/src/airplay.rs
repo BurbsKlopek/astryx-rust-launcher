@@ -451,27 +451,32 @@ fn handle_airplay_http_conn(
                 send_http(&mut stream, "200 OK", "text/x-apple-plist+xml", plist.as_bytes(), close_conn);
             }
             ("POST", "/play") => {
-                let (url, start_pos) = parse_airplay_play_body(&body);
-                if url.is_empty() {
-                    send_http(&mut stream, "400 Bad Request", "text/plain", b"Missing Content-Location", close_conn);
-                } else if !is_safe_http_url(&url) {
-                    send_http(&mut stream, "400 Bad Request", "text/plain", b"Invalid Content-Location URL", close_conn);
+                let snap = bridge::get_cast_playback();
+                if snap.active && snap.source != "AirPlay" {
+                    send_http(&mut stream, "409 Conflict", "text/plain", b"Active non-AirPlay session", close_conn);
                 } else {
-                    let title = extract_title_from_url(&url);
-                    let ok = bridge::cast_play_video(&url, &title, "AirPlay", start_pos);
-                    if let Ok(mut st) = status.lock() {
-                        st.video_active = ok;
-                        st.photo_active = false;
-                        st.now_playing_title = title.clone();
-                        st.client_ip = client_ip.to_string();
-                        st.last_event = if ok {
-                            format!("Playing video from {client_ip}")
-                        } else {
-                            "Failed to start video player".to_string()
-                        };
+                    let (url, start_pos) = parse_airplay_play_body(&body);
+                    if url.is_empty() {
+                        send_http(&mut stream, "400 Bad Request", "text/plain", b"Missing Content-Location", close_conn);
+                    } else if !is_safe_http_url(&url) {
+                        send_http(&mut stream, "400 Bad Request", "text/plain", b"Invalid Content-Location URL", close_conn);
+                    } else {
+                        let title = extract_title_from_url(&url);
+                        let ok = bridge::cast_play_video(&url, &title, "AirPlay", start_pos);
+                        if let Ok(mut st) = status.lock() {
+                            st.video_active = ok;
+                            st.photo_active = false;
+                            st.now_playing_title = title.clone();
+                            st.client_ip = client_ip.to_string();
+                            st.last_event = if ok {
+                                format!("Playing video from {client_ip}")
+                            } else {
+                                "Failed to start video player".to_string()
+                            };
+                        }
+                        ctx.request_repaint();
+                        send_http(&mut stream, "200 OK", "text/parameters", b"", close_conn);
                     }
-                    ctx.request_repaint();
-                    send_http(&mut stream, "200 OK", "text/parameters", b"", close_conn);
                 }
             }
             ("POST", "/rate") => {
@@ -499,10 +504,10 @@ fn handle_airplay_http_conn(
             }
             ("GET", "/scrub") => {
                 let snap = bridge::get_cast_playback();
-                let resp = format!(
-                    "duration: {:.6}\nposition: {:.6}\n",
-                    snap.duration_sec, snap.position_sec
-                );
+                let owned = !snap.active || snap.source == "AirPlay";
+                let dur = if owned { snap.duration_sec.max(0.0) } else { 0.0 };
+                let pos = if owned { snap.position_sec.max(0.0) } else { 0.0 };
+                let resp = format!("duration: {dur:.6}\nposition: {pos:.6}\n");
                 send_http(&mut stream, "200 OK", "text/parameters", resp.as_bytes(), close_conn);
             }
             ("POST", "/scrub") => {
@@ -536,7 +541,10 @@ fn handle_airplay_http_conn(
                 }
             }
             ("PUT", "/photo") => {
-                if body.len() < 32 {
+                let snap = bridge::get_cast_playback();
+                if snap.active && snap.source != "AirPlay" {
+                    send_http(&mut stream, "409 Conflict", "text/plain", b"Active non-AirPlay session", close_conn);
+                } else if body.len() < 32 {
                     send_http(&mut stream, "400 Bad Request", "text/plain", b"Empty photo", close_conn);
                 } else if let Err(msg) = validate_image_header(&body) {
                     send_http(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes(), close_conn);
@@ -562,10 +570,11 @@ fn handle_airplay_http_conn(
             }
             ("GET", "/playback-info") => {
                 let snap = bridge::get_cast_playback();
-                let dur = snap.duration_sec.max(0.0);
-                let pos = snap.position_sec.max(0.0);
-                let rate = if snap.is_playing { 1.0 } else { 0.0 };
-                let ready = if snap.active { "true" } else { "false" };
+                let visible = snap.active && snap.source == "AirPlay";
+                let dur = if visible { snap.duration_sec.max(0.0) } else { 0.0 };
+                let pos = if visible { snap.position_sec.max(0.0) } else { 0.0 };
+                let rate = if visible && snap.is_playing { 1.0 } else { 0.0 };
+                let ready = if visible { "true" } else { "false" };
                 let plist = format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\

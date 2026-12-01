@@ -484,15 +484,46 @@ export default function App() {
   const handleApplyExternalMessages = useCallback(
     (messages: any[]) => {
       if (!Array.isArray(messages)) return;
-      const safeMessages = messages.slice(0, 64).filter((m) => {
-        if (!m || typeof m !== 'object') return false;
-        const targetId =
-          m.createSurface?.surfaceId ??
-          m.updateComponents?.surfaceId ??
-          m.updateDataModel?.surfaceId ??
-          m.deleteSurface?.surfaceId;
-        return typeof targetId === 'string' && targetId.length > 0 && targetId !== HOME_SURFACE_ID;
-      });
+      const VALID_VERBS = [
+        'createSurface',
+        'updateComponents',
+        'updateDataModel',
+        'deleteSurface',
+      ] as const;
+      const safeMessages: any[] = [];
+      for (const m of messages) {
+        if (safeMessages.length >= 64) break;
+        if (!m || typeof m !== 'object' || Array.isArray(m)) continue;
+        if (Object.prototype.hasOwnProperty.call(m, 'messages')) continue;
+        if (Object.prototype.hasOwnProperty.call(m, 'type')) continue;
+        const presentVerbs = VALID_VERBS.filter(
+          (v) => Object.prototype.hasOwnProperty.call(m, v) && m[v] != null,
+        );
+        if (presentVerbs.length !== 1) continue;
+        const verb = presentVerbs[0];
+        const body = m[verb];
+        if (!body || typeof body !== 'object' || Array.isArray(body)) continue;
+        const sid = body.surfaceId;
+        if (typeof sid !== 'string' || sid.length === 0 || sid.length > 128 || sid === HOME_SURFACE_ID) {
+          continue;
+        }
+        const cleanBody: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(body)) {
+          if (
+            k !== 'messages' &&
+            k !== 'type' &&
+            k !== '__proto__' &&
+            k !== 'constructor' &&
+            k !== 'prototype'
+          ) {
+            cleanBody[k] = v;
+          }
+        }
+        safeMessages.push({
+          version: '1.0',
+          [verb]: cleanBody,
+        });
+      }
       if (safeMessages.length === 0) return;
       const toDelete: any[] = [];
       for (const m of safeMessages) {

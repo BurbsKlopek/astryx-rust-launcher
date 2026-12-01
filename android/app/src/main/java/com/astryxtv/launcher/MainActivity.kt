@@ -70,11 +70,21 @@ class MainActivity : AppCompatActivity() {
                 cacheMode = WebSettings.LOAD_DEFAULT
                 useWideViewPort = true
                 loadWithOverviewMode = true
+                setSupportMultipleWindows(true)
             }
 
             addJavascriptInterface(tvBridge, "AndroidTv")
 
             webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?
+                ): Boolean {
+                    return false
+                }
+
                 override fun onConsoleMessage(cm: android.webkit.ConsoleMessage): Boolean {
                     android.util.Log.d(
                         "AstryxTVWeb",
@@ -96,7 +106,20 @@ class MainActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest
                 ): WebResourceResponse? {
-                    return assetLoader.shouldInterceptRequest(request.url)
+                    val uri = request.url
+                    if (request.isForMainFrame &&
+                        (uri.scheme != "https" || uri.host != "appassets.androidplatform.net")
+                    ) {
+                        return WebResourceResponse(
+                            "text/plain",
+                            "utf-8",
+                            403,
+                            "Forbidden",
+                            emptyMap(),
+                            java.io.ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                    return assetLoader.shouldInterceptRequest(uri)
                 }
             }
         }

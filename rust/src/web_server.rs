@@ -2,9 +2,9 @@ use crate::bridge;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -16,6 +16,7 @@ const MAX_CONNS_PER_IP: usize = 4;
 const MAX_WEB_HEADERS: usize = 64;
 const MAX_WEB_LINE_BYTES: usize = 8192;
 const MAX_WEB_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUEUED_VOICE_BYTES: usize = 16 * 1024 * 1024;
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n";
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -152,6 +153,41 @@ pub(crate) fn read_body_chunked<R: Read>(
     Some(out)
 }
 
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match normalize_ip(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+fn is_non_canonical_numeric_host(host: &str) -> bool {
+    let labels: Vec<&str> = host.split('.').filter(|s| !s.is_empty()).collect();
+    if labels.is_empty() {
+        return true;
+    }
+    let all_numeric = labels.iter().all(|lbl| {
+        if let Some(hex) = lbl.strip_prefix("0x").or_else(|| lbl.strip_prefix("0X")) {
+            !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+        } else {
+            lbl.chars().all(|c| c.is_ascii_digit())
+        }
+    });
+    if !all_numeric {
+        return false;
+    }
+    if host.parse::<Ipv4Addr>().is_err() {
+        return true;
+    }
+    labels.iter().any(|lbl| lbl.len() > 1 && lbl.starts_with('0'))
+}
+
 pub(crate) fn is_safe_http_url(url: &str) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -160,10 +196,10 @@ pub(crate) fn is_safe_http_url(url: &str) -> bool {
     {
         return false;
     }
-    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
-        r
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
     } else if let Some(r) = trimmed.strip_prefix("https://") {
-        r
+        (443u16, r)
     } else {
         return false;
     };
@@ -173,32 +209,46 @@ pub(crate) fn is_safe_http_url(url: &str) -> bool {
         return false;
     }
     let host = extract_host_without_port(authority);
-    if host.is_empty() {
+    if host.is_empty() || host.contains('%') {
         return false;
     }
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower == "0.0.0.0" {
+    let port = if host.starts_with('[') {
+        authority
+            .strip_prefix(host)
+            .and_then(|s| s.strip_prefix(':'))
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(default_port)
+    } else if let Some((_, p)) = authority.trim().rsplit_once(':') {
+        p.parse::<u16>().unwrap_or(default_port)
+    } else {
+        default_port
+    };
+    let lower = host
+        .trim_matches(['[', ']'].as_ref())
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "0.0.0.0"
+        || is_non_canonical_numeric_host(&lower)
+    {
         return false;
     }
-    if let Ok(ip) = lower.trim_matches(['[', ']'].as_ref()).parse::<IpAddr>() {
-        match normalize_ip(ip) {
-            IpAddr::V4(v4) => {
-                if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() {
-                    return false;
-                }
-            }
-            IpAddr::V6(v6) => {
-                if v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || ((v6.segments()[0] & 0xffc0) == 0xfe80)
-                {
-                    return false;
-                }
-            }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return !is_forbidden_ip(ip);
+    }
+    let Ok(addrs) = (lower.as_str(), port).to_socket_addrs() else {
+        return false;
+    };
+    let mut saw_addr = false;
+    for sa in addrs {
+        saw_addr = true;
+        if is_forbidden_ip(sa.ip()) {
+            return false;
         }
     }
-    true
+    saw_addr
 }
 
 fn extract_host_without_port(authority: &str) -> &str {
@@ -346,6 +396,8 @@ pub enum WebCmd {
 pub struct WebCompanionController {
     stop_flag: Arc<AtomicBool>,
     token: Arc<Mutex<String>>,
+    bound_peer_ip: Arc<Mutex<Option<IpAddr>>>,
+    queued_voice_bytes: Arc<AtomicUsize>,
     local_ip: Arc<Mutex<String>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -360,7 +412,9 @@ impl WebCompanionController {
     pub fn new() -> Self {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
-            token: Arc::new(Mutex::new(generate_pairing_token())),
+            token: Arc::new(Mutex::new(String::new())),
+            bound_peer_ip: Arc::new(Mutex::new(None)),
+            queued_voice_bytes: Arc::new(AtomicUsize::new(0)),
             local_ip: Arc::new(Mutex::new(String::new())),
             handle: None,
         }
@@ -379,7 +433,18 @@ impl WebCompanionController {
         if let Ok(mut g) = self.token.lock() {
             *g = fresh.clone();
         }
+        if let Ok(mut b) = self.bound_peer_ip.lock() {
+            *b = None;
+        }
         fresh
+    }
+
+    pub fn release_voice_bytes(&self, n: usize) {
+        let _ = self
+            .queued_voice_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(n))
+            });
     }
 
     pub fn set_local_ip(&self, ip: &str) {
@@ -403,10 +468,14 @@ impl WebCompanionController {
 
         let tok_ref = Arc::clone(&self.token);
         if let Ok(mut g) = tok_ref.lock() {
-            if g.is_empty() {
-                *g = generate_pairing_token();
-            }
+            *g = generate_pairing_token();
         }
+        let bound_ref = Arc::clone(&self.bound_peer_ip);
+        if let Ok(mut b) = bound_ref.lock() {
+            *b = None;
+        }
+        let voice_q_ref = Arc::clone(&self.queued_voice_bytes);
+        voice_q_ref.store(0, Ordering::Release);
         let ip_ref = Arc::clone(&self.local_ip);
 
         let jh = std::thread::spawn(move || {
@@ -444,10 +513,15 @@ impl WebCompanionController {
                         let dir_c = cache_dir.clone();
                         let snap_c = config_snapshot.clone();
                         let tok_c = Arc::clone(&tok_ref);
+                        let bound_c = Arc::clone(&bound_ref);
+                        let voice_c = Arc::clone(&voice_q_ref);
                         let ip_c = Arc::clone(&ip_ref);
                         std::thread::spawn(move || {
                             let _guard = guard;
-                            handle_client(stream, &tx_c, &ctx_c, &dir_c, &snap_c, &tok_c, &ip_c);
+                            handle_client(
+                                stream, peer_ip, &tx_c, &ctx_c, &dir_c, &snap_c, &tok_c, &bound_c,
+                                &voice_c, &ip_c,
+                            );
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -467,6 +541,13 @@ impl WebCompanionController {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+        if let Ok(mut g) = self.token.lock() {
+            g.clear();
+        }
+        if let Ok(mut b) = self.bound_peer_ip.lock() {
+            *b = None;
+        }
+        self.queued_voice_bytes.store(0, Ordering::Release);
     }
 }
 
@@ -730,9 +811,10 @@ async function toggleMic(){
 
 fn route_body_cap(method: &str, path: &str) -> (usize, Duration) {
     match (method, path) {
-        ("POST", "/api/wallpaper") | ("POST", "/api/cast-photo") | ("POST", "/api/gemini-voice") => {
+        ("POST", "/api/wallpaper") | ("POST", "/api/cast-photo") => {
             (MAX_WEB_BODY_BYTES, Duration::from_secs(30))
         }
+        ("POST", "/api/gemini-voice") => (8 * 1024 * 1024, Duration::from_secs(30)),
         ("POST", "/api/import-config") | ("POST", "/api/a2ui") => {
             (256 * 1024, Duration::from_secs(15))
         }
@@ -785,11 +867,14 @@ fn send_web_cmd(
 
 fn handle_client(
     mut stream: TcpStream,
+    peer_ip: IpAddr,
     tx: &SyncSender<WebCmd>,
     ctx: &egui::Context,
     cache_dir: &str,
     config_snapshot: &Arc<Mutex<String>>,
     token_ref: &Arc<Mutex<String>>,
+    bound_peer_ip: &Arc<Mutex<Option<IpAddr>>>,
+    queued_voice_bytes: &Arc<AtomicUsize>,
     local_ip_ref: &Arc<Mutex<String>>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -892,6 +977,21 @@ fn handle_client(
             respond(&mut stream, "401 Unauthorized", "text/plain", b"Missing or invalid pairing token");
             return;
         }
+        if let Ok(mut bound) = bound_peer_ip.lock() {
+            match *bound {
+                None => *bound = Some(peer_ip),
+                Some(existing) if existing != peer_ip => {
+                    respond(
+                        &mut stream,
+                        "403 Forbidden",
+                        "text/plain",
+                        b"Pairing token bound to another device; rotate token on TV",
+                    );
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     let (cap, body_timeout) = route_body_cap(method, path);
@@ -974,7 +1074,14 @@ fn handle_client(
             }
         }
         ("POST", "/api/wallpaper") => {
-            if body.len() < 1024 {
+            if bridge::is_paused() {
+                respond(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    b"TV launcher is currently backgrounded",
+                );
+            } else if body.len() < 1024 {
                 respond(&mut stream, "400 Bad Request", "text/plain", b"Image too small");
             } else if let Err(msg) = crate::weather::validate_image_header(&body) {
                 respond(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes());
@@ -1025,13 +1132,35 @@ fn handle_client(
             if body.len() < 800 {
                 respond(&mut stream, "400 Bad Request", "text/plain", b"Voice clip too short");
             } else {
-                let mime = if content_type.starts_with("audio/") {
-                    content_type
+                let body_len = body.len();
+                let reserved = queued_voice_bytes
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        cur.checked_add(body_len)
+                            .filter(|&next| next <= MAX_QUEUED_VOICE_BYTES)
+                    })
+                    .is_ok();
+                if !reserved {
+                    respond(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"Voice queue busy, try again",
+                    );
                 } else {
-                    "audio/webm".to_string()
-                };
-                if send_web_cmd(&mut stream, tx, ctx, WebCmd::AskGeminiVoice(body, mime)) {
-                    respond(&mut stream, "200 OK", "text/plain", b"Gemini Voice processing on TV...");
+                    let mime = if content_type.starts_with("audio/") {
+                        content_type
+                    } else {
+                        "audio/webm".to_string()
+                    };
+                    if send_web_cmd(&mut stream, tx, ctx, WebCmd::AskGeminiVoice(body, mime)) {
+                        respond(&mut stream, "200 OK", "text/plain", b"Gemini Voice processing on TV...");
+                    } else {
+                        let _ = queued_voice_bytes.try_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |cur| Some(cur.saturating_sub(body_len)),
+                        );
+                    }
                 }
             }
         }
@@ -1050,41 +1179,57 @@ fn handle_client(
             }
         }
         ("POST", "/api/cast-video") => {
-            let raw = String::from_utf8_lossy(&body).trim().to_string();
-            let (url, title) = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-                (
-                    v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
-                    v.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
-                )
-            } else {
-                (raw, String::new())
-            };
-            if url.is_empty() {
-                respond(&mut stream, "400 Bad Request", "text/plain", b"Missing video URL");
-            } else if !is_safe_http_url(&url) {
+            if bridge::is_paused() && !bridge::get_cast_playback().active {
                 respond(
                     &mut stream,
-                    "400 Bad Request",
+                    "503 Service Unavailable",
                     "text/plain",
-                    b"Invalid or disallowed http(s) URL",
+                    b"TV launcher is currently backgrounded",
                 );
             } else {
-                let lbl = if title.is_empty() {
-                    "Astryx Web Cast".to_string()
+                let raw = String::from_utf8_lossy(&body).trim().to_string();
+                let (url, title) = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    (
+                        v.get("url").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                        v.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string(),
+                    )
                 } else {
-                    sanitize_log_str(&title, 64)
+                    (raw, String::new())
                 };
-                if bridge::cast_play_video(&url, &lbl, "Astryx Cast", 0.0) {
-                    if send_web_cmd(&mut stream, tx, ctx, WebCmd::CastVideoUrl(url, lbl)) {
-                        respond(&mut stream, "200 OK", "text/plain", b"Casting video to TV...");
-                    }
+                if url.is_empty() {
+                    respond(&mut stream, "400 Bad Request", "text/plain", b"Missing video URL");
+                } else if !is_safe_http_url(&url) {
+                    respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"Invalid or disallowed http(s) URL",
+                    );
                 } else {
-                    respond(&mut stream, "500 Internal Server Error", "text/plain", b"Failed to start video cast");
+                    let lbl = if title.is_empty() {
+                        "Astryx Web Cast".to_string()
+                    } else {
+                        sanitize_log_str(&title, 64)
+                    };
+                    if bridge::cast_play_video(&url, &lbl, "Astryx Cast", 0.0) {
+                        let _ = tx.try_send(WebCmd::CastVideoUrl(url, lbl));
+                        ctx.request_repaint();
+                        respond(&mut stream, "200 OK", "text/plain", b"Casting video to TV...");
+                    } else {
+                        respond(&mut stream, "500 Internal Server Error", "text/plain", b"Failed to start video cast");
+                    }
                 }
             }
         }
         ("POST", "/api/cast-photo") => {
-            if body.len() < 128 {
+            if bridge::is_paused() && !bridge::get_cast_playback().active {
+                respond(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    b"TV launcher is currently backgrounded",
+                );
+            } else if body.len() < 128 {
                 respond(&mut stream, "400 Bad Request", "text/plain", b"Photo too small");
             } else if let Err(msg) = crate::weather::validate_image_header(&body) {
                 respond(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes());
@@ -1096,9 +1241,9 @@ fn handle_client(
                     Ok(_) => {
                         let path_s = p.to_string_lossy().to_string();
                         if bridge::cast_show_photo(&path_s, "Astryx Cast") {
-                            if send_web_cmd(&mut stream, tx, ctx, WebCmd::CastPhotoUploaded(path_s)) {
-                                respond(&mut stream, "200 OK", "text/plain", b"Displaying photo on TV!");
-                            }
+                            let _ = tx.try_send(WebCmd::CastPhotoUploaded(path_s));
+                            ctx.request_repaint();
+                            respond(&mut stream, "200 OK", "text/plain", b"Displaying photo on TV!");
                         } else {
                             respond(&mut stream, "500 Internal Server Error", "text/plain", b"Failed to display cast photo");
                         }
@@ -1109,26 +1254,44 @@ fn handle_client(
         }
         ("POST", "/api/cast-playpause") => {
             let pb = bridge::get_cast_playback();
-            let msg: &[u8] = if pb.active && pb.is_video {
-                let next_rate = if pb.is_playing { 0.0 } else { 1.0 };
-                bridge::cast_set_rate(next_rate);
-                if next_rate > 0.0 {
-                    b"Resumed TV Cast"
-                } else {
-                    b"Paused TV Cast"
-                }
+            if bridge::is_paused() && !pb.active {
+                respond(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    b"TV launcher is currently backgrounded",
+                );
             } else {
-                bridge::media_play_pause();
-                b"Toggled Play / Pause"
-            };
-            if send_web_cmd(&mut stream, tx, ctx, WebCmd::CastPlayPause) {
+                let msg: &[u8] = if pb.active && pb.is_video {
+                    let next_rate = if pb.is_playing { 0.0 } else { 1.0 };
+                    bridge::cast_set_rate(next_rate);
+                    if next_rate > 0.0 {
+                        b"Resumed TV Cast"
+                    } else {
+                        b"Paused TV Cast"
+                    }
+                } else {
+                    bridge::media_play_pause();
+                    b"Toggled Play / Pause"
+                };
+                let _ = tx.try_send(WebCmd::CastPlayPause);
+                ctx.request_repaint();
                 respond(&mut stream, "200 OK", "text/plain", msg);
             }
         }
         ("POST", "/api/cast-stop") => {
-            bridge::cast_stop();
-            bridge::airplay_audio_stop();
-            if send_web_cmd(&mut stream, tx, ctx, WebCmd::CastStop) {
+            if bridge::is_paused() && !bridge::get_cast_playback().active {
+                respond(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "text/plain",
+                    b"TV launcher is currently backgrounded",
+                );
+            } else {
+                bridge::cast_stop();
+                bridge::airplay_audio_stop();
+                let _ = tx.try_send(WebCmd::CastStop);
+                ctx.request_repaint();
                 respond(&mut stream, "200 OK", "text/plain", b"Stopped TV Cast");
             }
         }

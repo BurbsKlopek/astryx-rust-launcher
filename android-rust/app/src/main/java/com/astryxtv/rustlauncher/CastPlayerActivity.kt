@@ -28,6 +28,9 @@ import android.widget.VideoView
 import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.URL
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -102,11 +105,107 @@ class CastPlayerActivity : Activity() {
         private fun sanitizeSeconds(raw: Double): Double =
             if (raw.isFinite()) raw.coerceAtLeast(0.0) else 0.0
 
+        private fun isForbiddenIp(ip: InetAddress): Boolean {
+            return ip.isLoopbackAddress || ip.isAnyLocalAddress || ip.isLinkLocalAddress || ip.isMulticastAddress
+        }
+
+        private fun isNonCanonicalNumericHost(host: String): Boolean {
+            val labels = host.split('.').filter { it.isNotEmpty() }
+            if (labels.isEmpty()) return true
+            val allNumeric = labels.all { lbl ->
+                if (lbl.startsWith("0x", ignoreCase = true)) {
+                    lbl.length > 2 && lbl.substring(2).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+                } else {
+                    lbl.all { it in '0'..'9' }
+                }
+            }
+            if (!allNumeric) return false
+            if (labels.size != 4) return true
+            return labels.any { lbl ->
+                (lbl.length > 1 && lbl.startsWith('0')) ||
+                    lbl.startsWith("0x", ignoreCase = true) ||
+                    (lbl.toIntOrNull()?.let { it !in 0..255 } ?: true)
+            }
+        }
+
+        private fun isLiteralIpHost(host: String): Boolean {
+            if (host.contains(':')) return true
+            val labels = host.split('.')
+            return labels.size == 4 && labels.all { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' } }
+        }
+
         private fun isAllowedMediaUrl(url: String): Boolean {
             val trimmed = url.trim()
             if (trimmed.isEmpty() || trimmed.length > 2048) return false
-            val scheme = Uri.parse(trimmed).scheme?.lowercase(Locale.US)
-            return scheme == "http" || scheme == "https"
+            if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return false
+            val parsed = try {
+                Uri.parse(trimmed)
+            } catch (_: Throwable) {
+                return false
+            }
+            val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val auth = parsed.encodedAuthority ?: return false
+            if (auth.contains('@') || !parsed.userInfo.isNullOrEmpty()) return false
+            val rawHost = parsed.host?.trimEnd('.')?.lowercase(Locale.US) ?: return false
+            val cleanHost = rawHost.removePrefix("[").removeSuffix("]")
+            if (cleanHost.isEmpty() || cleanHost.contains('%')) return false
+            if (cleanHost == "localhost" || cleanHost.endsWith(".localhost") || cleanHost == "0.0.0.0") {
+                return false
+            }
+            if (isNonCanonicalNumericHost(cleanHost)) return false
+            if (isLiteralIpHost(cleanHost)) {
+                return try {
+                    !isForbiddenIp(InetAddress.getByName(cleanHost))
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+            return true
+        }
+
+        private fun resolveSafeVideoUrl(initialUrl: String): String? {
+            var current = initialUrl.trim()
+            for (hop in 0..5) {
+                if (!isAllowedMediaUrl(current)) return null
+                val parsedUrl = try {
+                    URL(current)
+                } catch (_: Throwable) {
+                    return null
+                }
+                val host = parsedUrl.host.trimEnd('.').removePrefix("[").removeSuffix("]")
+                val addrs = try {
+                    InetAddress.getAllByName(host)
+                } catch (_: Throwable) {
+                    return null
+                }
+                if (addrs.isEmpty() || addrs.any { isForbiddenIp(it) }) {
+                    return null
+                }
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (parsedUrl.openConnection() as? HttpURLConnection) ?: return null
+                    conn.requestMethod = "HEAD"
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = 3000
+                    conn.readTimeout = 3000
+                    val code = conn.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308)) {
+                        val loc = conn.getHeaderField("Location")?.trim() ?: return null
+                        current = URL(parsedUrl, loc).toString()
+                        continue
+                    }
+                    return current
+                } catch (_: Throwable) {
+                    return null
+                } finally {
+                    try {
+                        conn?.disconnect()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            return null
         }
 
         private fun isInsideCacheDir(ctx: Context, filePath: String): Boolean {
@@ -232,6 +331,8 @@ class CastPlayerActivity : Activity() {
     private var isVideoMode = false
     private var pendingSeekMs = 0
     private var videoPrepared = false
+    @Volatile
+    private var videoLoadGen = 0L
 
     private val hideOsdRunnable = Runnable {
         if (::osdBar.isInitialized) {
@@ -457,9 +558,11 @@ class CastPlayerActivity : Activity() {
 
     private fun playVideo(url: String, title: String, source: String, startPosSec: Double) {
         if (!isAllowedMediaUrl(url)) {
+            resetState()
             finish()
             return
         }
+        val gen = ++videoLoadGen
         isVideoMode = true
         videoPrepared = false
         pendingSeekMs = (sanitizeSeconds(startPosSec) * 1000.0)
@@ -523,10 +626,29 @@ class CastPlayerActivity : Activity() {
             true
         }
 
-        videoView.setVideoURI(Uri.parse(url))
-        videoView.start()
-        mainHandler.post(pollRunnable)
         showOsd(true)
+        Thread {
+            val safeUrl = resolveSafeVideoUrl(url)
+            mainHandler.post {
+                if (isFinishing || isDestroyed || !isVideoMode || videoLoadGen != gen) {
+                    return@post
+                }
+                if (safeUrl == null) {
+                    timeView.text = "Blocked unsafe cast URL"
+                    synchronized(stateLock) {
+                        stateActive = false
+                        stateIsPlaying = false
+                        stateRate = 0f
+                    }
+                    showOsd(true)
+                    return@post
+                }
+                videoView.setVideoURI(Uri.parse(safeUrl))
+                videoView.start()
+                mainHandler.post(pollRunnable)
+                showOsd(true)
+            }
+        }.start()
     }
 
     private fun showPhoto(filePath: String, title: String, source: String) {
@@ -534,6 +656,7 @@ class CastPlayerActivity : Activity() {
             finish()
             return
         }
+        ++videoLoadGen
         isVideoMode = false
         videoPrepared = false
         mainHandler.removeCallbacks(pollRunnable)

@@ -78,6 +78,9 @@ impl A2uiEngine {
                 .get("surfaceId")
                 .and_then(|v| v.as_str())
                 .ok_or("createSurface missing surfaceId")?;
+            if sid == "tv_home" {
+                return Err("Reserved surfaceId 'tv_home' cannot be modified".to_string());
+            }
             if !surfaces.contains_key(sid) && surfaces.len() >= MAX_A2UI_SURFACES {
                 return Err("Surface limit reached".to_string());
             }
@@ -100,6 +103,9 @@ impl A2uiEngine {
                 .get("surfaceId")
                 .and_then(|v| v.as_str())
                 .ok_or("updateComponents missing surfaceId")?;
+            if sid == "tv_home" {
+                return Err("Reserved surfaceId 'tv_home' cannot be modified".to_string());
+            }
             let surface = surfaces
                 .get_mut(sid)
                 .ok_or_else(|| format!("Surface '{sid}' does not exist"))?;
@@ -124,6 +130,9 @@ impl A2uiEngine {
                 .get("surfaceId")
                 .and_then(|v| v.as_str())
                 .ok_or("updateDataModel missing surfaceId")?;
+            if sid == "tv_home" {
+                return Err("Reserved surfaceId 'tv_home' cannot be modified".to_string());
+            }
             let surface = surfaces
                 .get_mut(sid)
                 .ok_or_else(|| format!("Surface '{sid}' does not exist"))?;
@@ -133,6 +142,9 @@ impl A2uiEngine {
         }
         if let Some(ds) = msg.get("deleteSurface") {
             if let Some(sid) = ds.get("surfaceId").and_then(|v| v.as_str()) {
+                if sid == "tv_home" {
+                    return Err("Reserved surfaceId 'tv_home' cannot be modified".to_string());
+                }
                 surfaces.remove(sid);
             }
         }
