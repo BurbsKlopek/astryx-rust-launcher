@@ -165,7 +165,12 @@ where
     let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()).ok()? };
     let mut env = vm.attach_current_thread().ok()?;
     let activity = unsafe { JObject::from_raw(act_ptr.cast()) };
-    let result = f(&mut env, &activity);
+    let result = env
+        .with_local_frame(64, |frame_env| -> jni::errors::Result<Option<R>> {
+            Ok(f(frame_env, &activity))
+        })
+        .ok()
+        .flatten();
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_describe();
         let _ = env.exception_clear();
@@ -655,4 +660,283 @@ pub fn get_speak_level() -> f32 {
             .ok()
     })
     .unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoveredCastDevice {
+    pub name: String,
+    pub model: String,
+    pub status: String,
+    pub ip: String,
+    pub port: i32,
+    pub is_this_tv: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThirdPartyCastApp {
+    pub package_name: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastEnvironmentInfo {
+    pub google_cast_installed: bool,
+    pub google_cast_version: String,
+    pub google_cast_friendly_name: String,
+    pub google_cast_status: String,
+    pub device_mac_id: String,
+    pub discovered_cast_devices: Vec<DiscoveredCastDevice>,
+    pub third_party_cast_apps: Vec<ThirdPartyCastApp>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CastPlaybackSnapshot {
+    pub active: bool,
+    pub is_video: bool,
+    pub is_playing: bool,
+    pub duration_sec: f64,
+    pub position_sec: f64,
+    pub rate: f32,
+    pub title: String,
+    pub source: String,
+}
+
+pub fn get_airplay_device_id() -> String {
+    with_activity(|env, act| {
+        let val = env
+            .call_method(act, "rustGetAirPlayDeviceId", "()Ljava/lang/String;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        let s: String = env.get_string(&JString::from(val)).ok()?.into();
+        Some(s)
+    })
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "AA:57:00:11:22:33".to_string())
+}
+
+pub fn start_airplay_nsd(
+    device_name: &str,
+    device_id: &str,
+    video_port: i32,
+    audio_port: i32,
+) -> bool {
+    with_activity(|env, act| {
+        let jname = env.new_string(device_name).ok()?;
+        let jid = env.new_string(device_id).ok()?;
+        env.call_method(
+            act,
+            "rustStartAirPlayNsd",
+            "(Ljava/lang/String;Ljava/lang/String;II)Z",
+            &[
+                JValue::Object(&jname),
+                JValue::Object(&jid),
+                JValue::Int(video_port),
+                JValue::Int(audio_port),
+            ],
+        )
+        .ok()?
+        .z()
+        .ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn stop_airplay_nsd() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustStopAirPlayNsd", "()V", &[]).ok()?;
+        Some(())
+    });
+}
+
+pub fn refresh_google_cast_discovery() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustRefreshGoogleCastDiscovery", "()V", &[])
+            .ok()?;
+        Some(())
+    });
+}
+
+pub fn get_cast_environment() -> CastEnvironmentInfo {
+    with_activity(|env, act| {
+        let val = env
+            .call_method(
+                act,
+                "rustGetCastEnvironmentJson",
+                "()Ljava/lang/String;",
+                &[],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let s: String = env.get_string(&JString::from(val)).ok()?.into();
+        serde_json::from_str(&s).ok()
+    })
+    .unwrap_or_default()
+}
+
+pub fn open_google_cast() -> String {
+    with_activity(|env, act| {
+        let val = env
+            .call_method(act, "rustOpenGoogleCast", "()Ljava/lang/String;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        let s: String = env.get_string(&JString::from(val)).ok()?.into();
+        Some(s)
+    })
+    .unwrap_or_else(|| "ERR".to_string())
+}
+
+pub fn open_cast_settings() -> bool {
+    with_activity(|env, act| {
+        env.call_method(act, "rustOpenCastSettings", "()Z", &[])
+            .ok()?
+            .z()
+            .ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn cast_play_video(url: &str, title: &str, source: &str, start_pos_sec: f64) -> bool {
+    with_activity(|env, act| {
+        let jurl = env.new_string(url).ok()?;
+        let jtitle = env.new_string(title).ok()?;
+        let jsrc = env.new_string(source).ok()?;
+        env.call_method(
+            act,
+            "rustCastPlayVideo",
+            "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;D)Z",
+            &[
+                JValue::Object(&jurl),
+                JValue::Object(&jtitle),
+                JValue::Object(&jsrc),
+                JValue::Double(start_pos_sec),
+            ],
+        )
+        .ok()?
+        .z()
+        .ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn cast_show_photo(file_path: &str, source: &str) -> bool {
+    with_activity(|env, act| {
+        let jpath = env.new_string(file_path).ok()?;
+        let jsrc = env.new_string(source).ok()?;
+        env.call_method(
+            act,
+            "rustCastShowPhoto",
+            "(Ljava/lang/String;Ljava/lang/String;)Z",
+            &[JValue::Object(&jpath), JValue::Object(&jsrc)],
+        )
+        .ok()?
+        .z()
+        .ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn cast_set_rate(rate: f32) {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustCastSetRate", "(F)V", &[JValue::Float(rate)])
+            .ok()?;
+        Some(())
+    });
+}
+
+pub fn cast_seek(pos_sec: f64) {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustCastSeek", "(D)V", &[JValue::Double(pos_sec)])
+            .ok()?;
+        Some(())
+    });
+}
+
+pub fn cast_stop() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustCastStop", "()V", &[]).ok()?;
+        Some(())
+    });
+}
+
+pub fn get_cast_playback() -> CastPlaybackSnapshot {
+    with_activity(|env, act| {
+        let val = env
+            .call_method(act, "rustGetCastPlaybackJson", "()Ljava/lang/String;", &[])
+            .ok()?
+            .l()
+            .ok()?;
+        let s: String = env.get_string(&JString::from(val)).ok()?.into();
+        serde_json::from_str(&s).ok()
+    })
+    .unwrap_or_default()
+}
+
+pub fn airplay_audio_start(sample_rate: i32, channels: i32) -> bool {
+    with_activity(|env, act| {
+        env.call_method(
+            act,
+            "rustAirPlayAudioStart",
+            "(II)Z",
+            &[JValue::Int(sample_rate), JValue::Int(channels)],
+        )
+        .ok()?
+        .z()
+        .ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn airplay_audio_write(pcm_le: &[u8]) -> i32 {
+    if pcm_le.is_empty() {
+        return 0;
+    }
+    with_activity(|env, act| {
+        let jbytes = env.byte_array_from_slice(pcm_le).ok()?;
+        env.call_method(
+            act,
+            "rustAirPlayAudioWrite",
+            "([B)I",
+            &[JValue::Object(&jbytes)],
+        )
+        .ok()?
+        .i()
+        .ok()
+    })
+    .unwrap_or(-1)
+}
+
+pub fn airplay_audio_set_volume(gain: f32) {
+    let _ = with_activity(|env, act| {
+        env.call_method(
+            act,
+            "rustAirPlayAudioSetVolume",
+            "(F)V",
+            &[JValue::Float(gain)],
+        )
+        .ok()?;
+        Some(())
+    });
+}
+
+pub fn airplay_audio_flush() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustAirPlayAudioFlush", "()V", &[])
+            .ok()?;
+        Some(())
+    });
+}
+
+pub fn airplay_audio_stop() {
+    let _ = with_activity(|env, act| {
+        env.call_method(act, "rustAirPlayAudioStop", "()V", &[])
+            .ok()?;
+        Some(())
+    });
 }

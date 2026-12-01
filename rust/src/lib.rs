@@ -1,10 +1,12 @@
 mod a2ui;
+mod airplay;
 mod app;
 mod bridge;
 mod gemini;
 mod theme;
 mod updater;
 mod weather;
+mod weather_fx;
 mod web_server;
 
 use android_activity::AndroidApp;

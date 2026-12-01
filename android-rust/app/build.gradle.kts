@@ -19,6 +19,22 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = (project.findProperty("ASTRYX_KEYSTORE_PATH") as? String)
+                ?: System.getenv("ASTRYX_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = (project.findProperty("ASTRYX_KEYSTORE_PASSWORD") as? String)
+                    ?: System.getenv("ASTRYX_KEYSTORE_PASSWORD")
+                keyAlias = (project.findProperty("ASTRYX_KEY_ALIAS") as? String)
+                    ?: System.getenv("ASTRYX_KEY_ALIAS")
+                keyPassword = (project.findProperty("ASTRYX_KEY_PASSWORD") as? String)
+                    ?: System.getenv("ASTRYX_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -27,7 +43,10 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            val relSigning = signingConfigs.getByName("release")
+            if (relSigning.storeFile != null) {
+                signingConfig = relSigning
+            }
         }
         debug {
             isDebuggable = true

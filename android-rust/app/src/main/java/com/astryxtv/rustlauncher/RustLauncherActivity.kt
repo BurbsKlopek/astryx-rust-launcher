@@ -37,6 +37,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -49,6 +52,9 @@ import android.view.View
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.ArrayDeque
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 /**
@@ -59,6 +65,10 @@ import kotlin.math.roundToInt
 class RustLauncherActivity : NativeActivity() {
 
     companion object {
+        private const val MAX_CAST_DEVICES = 32
+        private const val MAX_RESOLVE_QUEUE = 64
+        private const val MAX_TXT_ATTR_LEN = 128
+
         init {
             try {
                 System.loadLibrary("astryx_tv_rust")
@@ -180,6 +190,9 @@ class RustLauncherActivity : NativeActivity() {
 
     override fun onDestroy() {
         rustStopVoiceSession()
+        rustStopAirPlayNsd()
+        stopGoogleCastDiscovery()
+        rustAirPlayAudioStop()
         try {
             ttsEngine?.shutdown()
             ttsEngine = null
@@ -680,8 +693,10 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustExportBackup(json: String): String {
         return try {
-            val dir = getExternalFilesDir(null) ?: filesDir
-            val f = File(dir, "astryx_launcher_backup.json")
+            if (json.toByteArray(Charsets.UTF_8).size > 512 * 1024) {
+                return "ERR:Backup exceeds 512 KiB size limit"
+            }
+            val f = File(filesDir, "astryx_launcher_backup.json")
             f.writeText(json)
             f.absolutePath
         } catch (t: Throwable) {
@@ -691,9 +706,11 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustImportBackup(): String {
         return try {
-            val dir = getExternalFilesDir(null) ?: filesDir
-            val f = File(dir, "astryx_launcher_backup.json")
-            if (f.exists()) f.readText() else ""
+            val f = File(filesDir, "astryx_launcher_backup.json")
+            if (!f.isFile || f.length() <= 0L || f.length() > 512L * 1024L) {
+                return ""
+            }
+            f.readText()
         } catch (_: Throwable) {
             ""
         }
@@ -840,7 +857,11 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustInstallApk(apkPath: String): String {
         return try {
-            val file = File(apkPath)
+            val file = File(apkPath).canonicalFile
+            val cachePrefix = cacheDir.canonicalFile.path + File.separator
+            if (!file.path.startsWith(cachePrefix)) {
+                return "ERR:Refused APK outside app cache directory"
+            }
             if (!file.exists() || file.length() < 100_000L) {
                 return "ERR:Downloaded APK file is missing or incomplete"
             }
@@ -858,32 +879,47 @@ class RustLauncherActivity : NativeActivity() {
 
             val installer = packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+            params.setAppPackageName(packageName)
             params.setSize(file.length())
             val sessionId = installer.createSession(params)
-            val session = installer.openSession(sessionId)
+            var session: PackageInstaller.Session? = null
+            var committed = false
+            try {
+                session = installer.openSession(sessionId)
+                session.openWrite("astryx_update", 0, file.length()).use { out ->
+                    FileInputStream(file).use { input ->
+                        val buf = ByteArray(65_536)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    session.fsync(out)
+                }
 
-            session.openWrite("astryx_update", 0, file.length()).use { out ->
-                FileInputStream(file).use { input ->
-                    val buf = ByteArray(65_536)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        out.write(buf, 0, n)
+                val callbackIntent = Intent(this, UpdateInstallReceiver::class.java)
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pending = PendingIntent.getBroadcast(this, sessionId, callbackIntent, flags)
+                session.commit(pending.intentSender)
+                committed = true
+                "OK"
+            } finally {
+                if (!committed) {
+                    try {
+                        session?.abandon()
+                    } catch (_: Throwable) {
                     }
                 }
-                session.fsync(out)
+                try {
+                    session?.close()
+                } catch (_: Throwable) {
+                }
             }
-
-            val callbackIntent = Intent(this, UpdateInstallReceiver::class.java)
-            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pending = PendingIntent.getBroadcast(this, sessionId, callbackIntent, flags)
-            session.commit(pending.intentSender)
-            session.close()
-            "OK"
         } catch (t: Throwable) {
             "ERR:${t.message ?: t.javaClass.simpleName}"
         }
@@ -897,13 +933,13 @@ class RustLauncherActivity : NativeActivity() {
     @Volatile private var voiceAutoStopped = false
     @Volatile private var currentMicLevel = 0f
     @Volatile private var recordedWavBytes: ByteArray = ByteArray(0)
-    private var recordThread: Thread? = null
+    @Volatile private var recordThread: Thread? = null
 
     @Volatile private var isPlayingSpeech = false
     @Volatile private var stopSpeechRequested = false
     @Volatile private var currentSpeakLevel = 0f
-    private var activeAudioTrack: AudioTrack? = null
-    private var ttsEngine: TextToSpeech? = null
+    @Volatile private var activeAudioTrack: AudioTrack? = null
+    @Volatile private var ttsEngine: TextToSpeech? = null
     @Volatile private var ttsReady = false
 
     private fun ensureTts() {
@@ -1155,18 +1191,23 @@ class RustLauncherActivity : NativeActivity() {
                 val c1 = wav[pos + 1].toInt().toChar()
                 val c2 = wav[pos + 2].toInt().toChar()
                 val c3 = wav[pos + 3].toInt().toChar()
-                val chunkSize = bb.getInt(pos + 4)
-                val chunkData = pos + 8
-                if (c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' && chunkData + 16 <= wav.size) {
+                val chunkSizeU = bb.getInt(pos + 4).toLong() and 0xFFFF_FFFFL
+                val chunkDataLong = pos.toLong() + 8L
+                val wavSizeLong = wav.size.toLong()
+                if (chunkDataLong > wavSizeLong) break
+                val chunkData = chunkDataLong.toInt()
+                if (c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' && chunkDataLong + 16L <= wavSizeLong) {
                     channels = bb.getShort(chunkData + 2).toInt().coerceIn(1, 2)
                     sampleRate = bb.getInt(chunkData + 4).coerceIn(8_000, 48_000)
                 } else if (c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a') {
                     dataStart = chunkData
-                    dataLen = chunkSize.coerceAtMost(wav.size - chunkData)
+                    val avail = (wavSizeLong - chunkDataLong).coerceAtLeast(0L)
+                    dataLen = minOf(chunkSizeU, avail).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     break
                 }
-                if (chunkSize < 0) break
-                pos = chunkData + chunkSize + (chunkSize and 1)
+                val nextPos = chunkDataLong + chunkSizeU + (chunkSizeU and 1L)
+                if (nextPos <= pos.toLong() || nextPos > wavSizeLong) break
+                pos = nextPos.toInt()
             }
             if (dataStart < 0 || dataLen <= 0) return false
 
@@ -1293,5 +1334,508 @@ class RustLauncherActivity : NativeActivity() {
             return (0.35 + 0.35 * kotlin.math.sin(t) * kotlin.math.cos(t * 1.7)).toFloat().coerceIn(0.1f, 0.85f)
         }
         return currentSpeakLevel
+    }
+
+    // =========================================================================
+    // AirPlay (NSD/mDNS + RAOP AudioTrack) & Google Cast Discovery / Launcher
+    // =========================================================================
+
+    private val nsdManager: NsdManager? by lazy {
+        getSystemService(Context.NSD_SERVICE) as? NsdManager
+    }
+    private val airPlayNsdLock = Any()
+    private var airPlayVideoRegListener: NsdManager.RegistrationListener? = null
+    private var airPlayAudioRegListener: NsdManager.RegistrationListener? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
+
+    private var googleCastDiscListener: NsdManager.DiscoveryListener? = null
+    private val discoveredCastDevices = ConcurrentHashMap<String, JSONObject>()
+    private val resolveQueue = ArrayDeque<NsdServiceInfo>()
+    private val resolveLock = Any()
+    @Volatile
+    private var isResolvingCast = false
+
+    private var airPlayAudioTrack: AudioTrack? = null
+    private val airPlayAudioLock = Any()
+
+    fun rustGetAirPlayDeviceId(): String {
+        val existing = prefs.getString("airplay_device_id", "") ?: ""
+        if (existing.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$"))) {
+            return existing
+        }
+        val seed = try {
+            @Suppress("HardwareIds")
+            Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
+                ?.filter { it.isLetterOrDigit() }
+                ?.uppercase(Locale.US)
+                .orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }.ifEmpty {
+            UUID.randomUUID().toString().replace("-", "").uppercase(Locale.US)
+        }
+        val padded = (seed + "A57F01B2").take(8).padEnd(8, '0')
+        val hex = padded.map {
+            if (it in '0'..'9' || it in 'A'..'F') it else ((it.code % 6) + 'A'.code).toChar()
+        }.joinToString("")
+        val mac = "AA:57:${hex.substring(0, 2)}:${hex.substring(2, 4)}:${hex.substring(4, 6)}:${hex.substring(6, 8)}"
+        prefs.edit().putString("airplay_device_id", mac).apply()
+        return mac
+    }
+
+    fun rustStartAirPlayNsd(deviceName: String, deviceId: String, videoPort: Int, audioPort: Int): Boolean {
+        synchronized(airPlayNsdLock) {
+            rustStopAirPlayNsd()
+            val mgr = nsdManager ?: return false
+            return try {
+                try {
+                    val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val lock = wm?.createMulticastLock("astryx_airplay_mdns")
+                    lock?.setReferenceCounted(false)
+                    lock?.acquire()
+                    multicastLock = lock
+                } catch (_: Throwable) {
+                }
+
+                val cleanName = deviceName.trim().ifEmpty { "Astryx TV" }.take(48)
+                val cleanId = deviceId.trim().ifEmpty { rustGetAirPlayDeviceId() }
+
+                // Advertise strictly _raop._tcp. (Classic AirPlay 1 unencrypted PCM Audio)
+                // so iOS/macOS does not attempt FairPlay/HomeKit /pair-setup on port 7000.
+                val raopPrefix = cleanId.replace(":", "")
+                val audioInfo = NsdServiceInfo().apply {
+                    serviceName = "${raopPrefix}@${cleanName.take(40)}"
+                    serviceType = "_raop._tcp."
+                    port = audioPort
+                    setAttribute("txtvers", "1")
+                    setAttribute("ch", "2")
+                    setAttribute("cn", "0")
+                    setAttribute("et", "0")
+                    setAttribute("md", "0,1,2")
+                    setAttribute("pw", "false")
+                    setAttribute("sm", "false")
+                    setAttribute("sr", "44100")
+                    setAttribute("ss", "16")
+                    setAttribute("sv", "false")
+                    setAttribute("tp", "UDP")
+                    setAttribute("vn", "3")
+                    setAttribute("vs", "130.14")
+                    setAttribute("am", "Shairport")
+                    setAttribute("sf", "0x4")
+                }
+                val audioListener = object : NsdManager.RegistrationListener {
+                    override fun onServiceRegistered(info: NsdServiceInfo) {}
+                    override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onServiceUnregistered(info: NsdServiceInfo) {}
+                    override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+                }
+                airPlayAudioRegListener = audioListener
+                mgr.registerService(audioInfo, NsdManager.PROTOCOL_DNS_SD, audioListener)
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    fun rustStopAirPlayNsd() {
+        synchronized(airPlayNsdLock) {
+            val mgr = nsdManager
+            airPlayVideoRegListener?.let { listener ->
+                try {
+                    mgr?.unregisterService(listener)
+                } catch (_: Throwable) {
+                }
+            }
+            airPlayVideoRegListener = null
+
+            airPlayAudioRegListener?.let { listener ->
+                try {
+                    mgr?.unregisterService(listener)
+                } catch (_: Throwable) {
+                }
+            }
+            airPlayAudioRegListener = null
+
+            multicastLock?.let { lock ->
+                try {
+                    if (lock.isHeld) lock.release()
+                } catch (_: Throwable) {
+                }
+            }
+            multicastLock = null
+        }
+    }
+
+    private fun stopGoogleCastDiscovery() {
+        val mgr = nsdManager
+        googleCastDiscListener?.let { listener ->
+            try {
+                mgr?.stopServiceDiscovery(listener)
+            } catch (_: Throwable) {
+            }
+        }
+        googleCastDiscListener = null
+        synchronized(resolveLock) {
+            resolveQueue.clear()
+            isResolvingCast = false
+        }
+    }
+
+    private fun processNextCastResolve() {
+        val mgr = nsdManager ?: return
+        val next: NsdServiceInfo?
+        synchronized(resolveLock) {
+            if (isResolvingCast || resolveQueue.isEmpty()) return
+            isResolvingCast = true
+            next = resolveQueue.removeFirst()
+        }
+        if (next == null) return
+        try {
+            @Suppress("DEPRECATION")
+            mgr.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    synchronized(resolveLock) {
+                        isResolvingCast = false
+                    }
+                    processNextCastResolve()
+                }
+
+                override fun onServiceResolved(resolved: NsdServiceInfo) {
+                    try {
+                        val attrs = resolved.attributes
+                        fun attr(k: String): String {
+                            val b = attrs[k] ?: return ""
+                            return String(b, Charsets.UTF_8)
+                                .replace(Regex("[\\u0000-\\u001F\\u007F]"), " ")
+                                .trim()
+                                .take(MAX_TXT_ATTR_LEN)
+                        }
+                        @Suppress("DEPRECATION")
+                        val ip = (resolved.host?.hostAddress ?: "").take(64)
+                        val localIp = rustGetLocalIp()
+                        val rawName = resolved.serviceName
+                            ?.replace(Regex("[\\u0000-\\u001F\\u007F]"), " ")
+                            ?.trim()
+                            ?.take(MAX_TXT_ATTR_LEN)
+                            ?: "Google Cast Device"
+                        val name = attr("fn").ifEmpty { rawName }
+                        val model = attr("md").ifEmpty { "Chromecast" }
+                        val status = attr("rs")
+                        val key = "${rawName}@$ip:${resolved.port}"
+                        if (discoveredCastDevices.size < MAX_CAST_DEVICES || discoveredCastDevices.containsKey(key)) {
+                            val obj = JSONObject().apply {
+                                put("name", name)
+                                put("model", model)
+                                put("status", status)
+                                put("ip", ip)
+                                put("port", resolved.port)
+                                put("isThisTv", ip.isNotEmpty() && ip == localIp)
+                            }
+                            discoveredCastDevices[key] = obj
+                            notifyStatusChanged()
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        synchronized(resolveLock) {
+                            isResolvingCast = false
+                        }
+                        processNextCastResolve()
+                    }
+                }
+            })
+        } catch (_: Throwable) {
+            synchronized(resolveLock) {
+                isResolvingCast = false
+            }
+        }
+    }
+
+    fun rustRefreshGoogleCastDiscovery() {
+        val mgr = nsdManager ?: return
+        stopGoogleCastDiscovery()
+        discoveredCastDevices.clear()
+        try {
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {}
+                override fun onServiceFound(serviceInfo: NsdServiceInfo) {
+                    synchronized(resolveLock) {
+                        if (resolveQueue.size < MAX_RESOLVE_QUEUE) {
+                            resolveQueue.addLast(serviceInfo)
+                        }
+                    }
+                    processNextCastResolve()
+                }
+                override fun onServiceLost(serviceInfo: NsdServiceInfo) {
+                    val prefix = "${serviceInfo.serviceName}@"
+                    discoveredCastDevices.keys.filter { it.startsWith(prefix) }.forEach {
+                        discoveredCastDevices.remove(it)
+                    }
+                    notifyStatusChanged()
+                }
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
+                    stopGoogleCastDiscovery()
+                }
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            }
+            googleCastDiscListener = listener
+            mgr.discoverServices("_googlecast._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun rustGetCastEnvironmentJson(): String {
+        val obj = JSONObject()
+        try {
+            val pm = packageManager
+            var castInstalled = false
+            var castVersion = ""
+            try {
+                val pi = pm.getPackageInfo("com.google.android.apps.mediashell", 0)
+                if (pi.applicationInfo?.enabled != false) {
+                    castInstalled = true
+                    castVersion = pi.versionName ?: ""
+                }
+            } catch (_: Throwable) {
+            }
+
+            var friendlyName = ""
+            var castStatus = ""
+            val devicesArr = JSONArray()
+            for (d in discoveredCastDevices.values) {
+                devicesArr.put(d)
+                if (d.optBoolean("isThisTv", false)) {
+                    if (friendlyName.isEmpty()) friendlyName = d.optString("name", "")
+                    if (castStatus.isEmpty()) castStatus = d.optString("status", "")
+                }
+            }
+
+            if (friendlyName.isEmpty()) {
+                friendlyName = try {
+                    Settings.Global.getString(contentResolver, "device_name")?.trim().orEmpty()
+                } catch (_: Throwable) {
+                    ""
+                }.ifEmpty { Build.MODEL ?: "Google TV" }
+            }
+            if (castStatus.isEmpty()) {
+                castStatus = if (castInstalled) "Ready to Cast" else "Not Installed"
+            }
+
+            val thirdPartyCandidates = listOf(
+                "com.ionitech.airscreen" to "AirScreen",
+                "com.softmedia.receiver" to "AirPlay / DLNA Receiver",
+                "com.waxrain.airplaydmr3" to "AirPin PRO",
+                "com.waxrain.airplaydmr2" to "AirPin",
+                "com.apowersoft.mirror.tv" to "ApowerMirror TV",
+            )
+            val thirdPartyArr = JSONArray()
+            for ((pkg, fallbackLabel) in thirdPartyCandidates) {
+                try {
+                    val ai = pm.getApplicationInfo(pkg, 0)
+                    val label = pm.getApplicationLabel(ai).toString().ifBlank { fallbackLabel }
+                    thirdPartyArr.put(JSONObject().apply {
+                        put("packageName", pkg)
+                        put("label", label)
+                    })
+                } catch (_: Throwable) {
+                }
+            }
+
+            obj.put("googleCastInstalled", castInstalled)
+            obj.put("googleCastVersion", castVersion)
+            obj.put("googleCastFriendlyName", friendlyName)
+            obj.put("googleCastStatus", castStatus)
+            obj.put("deviceMacId", rustGetAirPlayDeviceId())
+            obj.put("discoveredCastDevices", devicesArr)
+            obj.put("thirdPartyCastApps", thirdPartyArr)
+        } catch (_: Throwable) {
+        }
+        return obj.toString()
+    }
+
+    fun rustOpenGoogleCast(): String {
+        val pkg = "com.google.android.apps.mediashell"
+        val installed = try {
+            packageManager.getPackageInfo(pkg, 0)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        if (!installed) {
+            rustOpenCastSettings()
+            return "NOT_INSTALLED"
+        }
+
+        val intents = listOfNotNull(
+            Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                setClassName(pkg, "org.chromium.chromecast.shell.CastWebContentsActivity")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            packageManager.getLeanbackLaunchIntentForPackage(pkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        for (i in intents) {
+            try {
+                if (i.resolveActivity(packageManager) != null) {
+                    startActivity(i)
+                    return "LAUNCHED"
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        rustOpenCastSettings()
+        return "OPENED_SETTINGS"
+    }
+
+    fun rustOpenCastSettings(): Boolean {
+        val candidates = mutableListOf(
+            Intent(Settings.ACTION_CAST_SETTINGS),
+        )
+        try {
+            packageManager.getPackageInfo("com.google.android.apps.mediashell", 0)
+            candidates.add(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:com.google.android.apps.mediashell")
+                }
+            )
+        } catch (_: Throwable) {
+        }
+        candidates.add(Intent(Settings.ACTION_DISPLAY_SETTINGS))
+        candidates.add(Intent(Settings.ACTION_SETTINGS))
+
+        for (i in candidates) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (i.resolveActivity(packageManager) != null) {
+                    startActivity(i)
+                    return true
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    fun rustCastPlayVideo(url: String, title: String, source: String, startPosSec: Double): Boolean {
+        return CastPlayerActivity.launchVideo(applicationContext, url, title, source, startPosSec)
+    }
+
+    fun rustCastShowPhoto(filePath: String, source: String): Boolean {
+        return CastPlayerActivity.launchPhoto(applicationContext, filePath, source)
+    }
+
+    fun rustCastSetRate(rate: Float) {
+        CastPlayerActivity.remoteSetRate(rate)
+    }
+
+    fun rustCastSeek(posSec: Double) {
+        CastPlayerActivity.remoteSeek(posSec)
+    }
+
+    fun rustCastStop() {
+        CastPlayerActivity.remoteStop()
+    }
+
+    fun rustGetCastPlaybackJson(): String {
+        return CastPlayerActivity.toJson()
+    }
+
+    fun rustAirPlayAudioStart(sampleRate: Int, channels: Int): Boolean {
+        val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val rate = sampleRate.coerceIn(8_000, 48_000)
+        synchronized(airPlayAudioLock) {
+            val prev = airPlayAudioTrack
+            airPlayAudioTrack = null
+            if (prev != null) {
+                try {
+                    prev.pause()
+                    prev.flush()
+                    prev.stop()
+                } catch (_: Throwable) {
+                }
+                try {
+                    prev.release()
+                } catch (_: Throwable) {
+                }
+            }
+            return try {
+                val minBuf = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                    .coerceAtLeast(8192)
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(rate)
+                            .setChannelMask(chMask)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(minBuf * 4)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                track.play()
+                airPlayAudioTrack = track
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    fun rustAirPlayAudioWrite(pcmLe: ByteArray): Int {
+        if (pcmLe.isEmpty()) return 0
+        val track = synchronized(airPlayAudioLock) { airPlayAudioTrack } ?: return 0
+        return try {
+            track.write(pcmLe, 0, pcmLe.size)
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    fun rustAirPlayAudioSetVolume(gain: Float) {
+        val track = synchronized(airPlayAudioLock) { airPlayAudioTrack } ?: return
+        try {
+            track.setVolume(gain.coerceIn(0f, 1f))
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun rustAirPlayAudioFlush() {
+        val track = synchronized(airPlayAudioLock) { airPlayAudioTrack } ?: return
+        try {
+            track.pause()
+            track.flush()
+            track.play()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun rustAirPlayAudioStop() {
+        val track = synchronized(airPlayAudioLock) {
+            val t = airPlayAudioTrack
+            airPlayAudioTrack = null
+            t
+        } ?: return
+        try {
+            track.pause()
+            track.flush()
+            track.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            track.release()
+        } catch (_: Throwable) {
+        }
     }
 }

@@ -140,6 +140,14 @@ pub const WEATHER_CITY_PRESETS: [(&str, f64, f64); 7] = [
     ("Tokyo · JP", 35.6762, 139.6503),
 ];
 
+pub const AIRPLAY_NAME_PRESETS: [&str; 5] = [
+    "Astryx TV",
+    "Living Room TV",
+    "Google Streamer",
+    "Cinema Room",
+    "Bedroom TV",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IconSize {
     Compact,
@@ -195,6 +203,7 @@ pub enum SettingsViewMode {
 }
 
 impl SettingsViewMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Grid => "Grid Cards",
@@ -293,6 +302,10 @@ fn default_gemini_model() -> String {
     "gemini-4-hydrogen".to_string()
 }
 
+fn default_airplay_name() -> String {
+    "Astryx TV".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherConfig {
     pub astryx_theme: AstryxThemeId,
@@ -314,6 +327,8 @@ pub struct LauncherConfig {
     pub live_sky_motion: bool,
     #[serde(default = "default_true")]
     pub show_status_pill: bool,
+    #[serde(default = "default_true")]
+    pub weather_fx_overlay: bool,
     #[serde(default = "default_true")]
     pub auto_night_dim: bool,
     #[serde(default)]
@@ -381,6 +396,14 @@ pub struct LauncherConfig {
     pub gemini_api_key: String,
     #[serde(default = "default_gemini_model")]
     pub gemini_model: String,
+    #[serde(default = "default_true")]
+    pub cast_enabled: bool,
+    #[serde(default = "default_true")]
+    pub airplay_enabled: bool,
+    #[serde(default)]
+    pub airplay_video_enabled: bool,
+    #[serde(default = "default_airplay_name")]
+    pub airplay_name: String,
 }
 
 impl Default for LauncherConfig {
@@ -398,6 +421,7 @@ impl Default for LauncherConfig {
             modal_pop_in: true,
             live_sky_motion: true,
             show_status_pill: true,
+            weather_fx_overlay: true,
             auto_night_dim: true,
             onboarding_done: false,
             show_fps_meter: false,
@@ -437,6 +461,10 @@ impl Default for LauncherConfig {
             gemini_enabled: true,
             gemini_api_key: String::new(),
             gemini_model: default_gemini_model(),
+            cast_enabled: true,
+            airplay_enabled: true,
+            airplay_video_enabled: false,
+            airplay_name: default_airplay_name(),
         }
     }
 }
@@ -451,6 +479,80 @@ pub const ACCENT_PRESETS: [(&str, [u8; 3], [u8; 3]); 6] = [
 ];
 
 impl LauncherConfig {
+    pub fn sanitized_for_export(&self) -> Self {
+        let mut out = self.clone();
+        out.gemini_api_key.clear();
+        out
+    }
+
+    pub fn sanitize(&mut self, cache_dir: &str, installed_apps: &[crate::bridge::TvAppInfo]) {
+        self.bg_blur = self.bg_blur.min(5);
+        self.menu_opacity = if self.menu_opacity.is_finite() {
+            self.menu_opacity.clamp(0.35, 0.96)
+        } else {
+            0.72
+        };
+        self.startup_delay_secs = self.startup_delay_secs.min(30);
+        if !self.weather_lat.is_finite() || !(-90.0..=90.0).contains(&self.weather_lat) {
+            self.weather_lat = default_lat();
+        }
+        if !self.weather_lon.is_finite() || !(-180.0..=180.0).contains(&self.weather_lon) {
+            self.weather_lon = default_lon();
+        }
+        let clean_city: String = self
+            .weather_city
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        self.weather_city = if clean_city.trim().is_empty() {
+            default_city()
+        } else {
+            clean_city.trim().to_string()
+        };
+        let clean_ap: String = self
+            .airplay_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(48)
+            .collect();
+        self.airplay_name = if clean_ap.trim().is_empty() {
+            default_airplay_name()
+        } else {
+            clean_ap.trim().to_string()
+        };
+        let gm = self.gemini_model.trim();
+        self.gemini_model = crate::gemini::GEMINI_MODELS
+            .iter()
+            .copied()
+            .find(|&m| m == gm)
+            .unwrap_or(crate::gemini::DEFAULT_GEMINI_MODEL)
+            .to_string();
+
+        if !self.custom_wallpaper_path.is_empty()
+            && !crate::weather::is_confined_regular_file(&self.custom_wallpaper_path, cache_dir)
+        {
+            self.custom_wallpaper_path.clear();
+            if self.weather_scene == WeatherScene::CustomLocal {
+                self.weather_scene = WeatherScene::Auto;
+            }
+        }
+
+        if !installed_apps.is_empty()
+            && !self.startup_app_pkg.is_empty()
+            && !installed_apps
+                .iter()
+                .any(|a| a.package_name == self.startup_app_pkg)
+        {
+            self.startup_app_pkg.clear();
+            if self.startup_mode == StartupMode::LaunchApp {
+                self.startup_mode = StartupMode::Home;
+            }
+        }
+    }
+
     pub fn accent(&self) -> Color32 {
         let (_, rgb, _) = ACCENT_PRESETS[self.accent_idx % ACCENT_PRESETS.len()];
         Color32::from_rgb(rgb[0], rgb[1], rgb[2])

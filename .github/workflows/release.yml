@@ -6,11 +6,13 @@ on:
       - 'v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
@@ -36,26 +38,72 @@ jobs:
           CC_armv7_linux_androideabi=armv7a-linux-androideabi26-clang \
           AR_armv7_linux_androideabi=llvm-ar \
           CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=armv7a-linux-androideabi26-clang \
-          cargo build --release --target armv7-linux-androideabi
+          cargo build --release --locked --target armv7-linux-androideabi
 
           CC_aarch64_linux_android=aarch64-linux-android26-clang \
           AR_aarch64_linux_android=llvm-ar \
           CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=aarch64-linux-android26-clang \
-          cargo build --release --target aarch64-linux-android
+          cargo build --release --locked --target aarch64-linux-android
 
           mkdir -p ../android-rust/app/src/main/jniLibs/armeabi-v7a ../android-rust/app/src/main/jniLibs/arm64-v8a
           cp target/armv7-linux-androideabi/release/libastryx_tv_rust.so ../android-rust/app/src/main/jniLibs/armeabi-v7a/
           cp target/aarch64-linux-android/release/libastryx_tv_rust.so ../android-rust/app/src/main/jniLibs/arm64-v8a/
 
-      - name: Assemble Android Release APK
+      - name: Prepare release signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          ASTRYX_KEYSTORE_PASSWORD: ${{ secrets.ASTRYX_KEYSTORE_PASSWORD }}
+          ASTRYX_KEY_ALIAS: ${{ secrets.ASTRYX_KEY_ALIAS }}
+          ASTRYX_KEY_PASSWORD: ${{ secrets.ASTRYX_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$ASTRYX_KEYSTORE_PASSWORD" ] || [ -z "$ASTRYX_KEY_ALIAS" ] || [ -z "$ASTRYX_KEY_PASSWORD" ]; then
+            echo "Release signing secrets are required" >&2
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+
+      - name: Assemble signed Android Release APK
+        env:
+          ASTRYX_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ASTRYX_KEYSTORE_PASSWORD: ${{ secrets.ASTRYX_KEYSTORE_PASSWORD }}
+          ASTRYX_KEY_ALIAS: ${{ secrets.ASTRYX_KEY_ALIAS }}
+          ASTRYX_KEY_PASSWORD: ${{ secrets.ASTRYX_KEY_PASSWORD }}
         run: |
           cd android-rust
           chmod +x gradlew
-          ./gradlew assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk "../Astryx-Rust-Launcher-${GITHUB_REF_NAME}.apk"
+          ./gradlew assembleRelease --no-daemon
+          cd ..
+          APK_NAME="Astryx-Rust-Launcher-${GITHUB_REF_NAME}.apk"
+          cp android-rust/app/build/outputs/apk/release/app-release.apk "$APK_NAME"
+          sha256sum "$APK_NAME" > SHA256SUMS.txt
+
+      - name: Clean up release keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            Astryx-Rust-Launcher-${{ github.ref_name }}.apk
+            SHA256SUMS.txt
+
+  publish-release:
+    needs: build-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: Astryx-Rust-Launcher-${{ github.ref_name }}.apk
+          files: |
+            Astryx-Rust-Launcher-${{ github.ref_name }}.apk
+            SHA256SUMS.txt
           generate_release_notes: true

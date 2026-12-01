@@ -23,6 +23,7 @@ pub struct ReleaseInfo {
 #[derive(Debug, Clone)]
 pub enum UpdateCheckOutcome {
     UpToDate {
+        #[allow(dead_code)]
         current: String,
         latest: Option<String>,
     },
@@ -93,7 +94,18 @@ pub fn check_for_update(current_version: &str) -> UpdateCheckOutcome {
         }
     };
 
-    let gh: GhRelease = match resp.into_json() {
+    let mut raw_meta = Vec::new();
+    if let Err(e) = resp
+        .into_reader()
+        .take((2 * 1024 * 1024 + 1) as u64)
+        .read_to_end(&mut raw_meta)
+    {
+        return UpdateCheckOutcome::Error(format!("Invalid release metadata: {e}"));
+    }
+    if raw_meta.len() > 2 * 1024 * 1024 {
+        return UpdateCheckOutcome::Error("Release metadata exceeded size limit.".to_string());
+    }
+    let gh: GhRelease = match serde_json::from_slice(&raw_meta) {
         Ok(v) => v,
         Err(e) => {
             return UpdateCheckOutcome::Error(format!("Invalid release metadata: {e}"));
@@ -120,7 +132,10 @@ pub fn check_for_update(current_version: &str) -> UpdateCheckOutcome {
         .assets
         .unwrap_or_default()
         .into_iter()
-        .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"));
+        .find(|a| {
+            a.name.to_ascii_lowercase().ends_with(".apk")
+                && is_trusted_update_url(&a.browser_download_url)
+        });
 
     let Some(asset) = apk else {
         return UpdateCheckOutcome::Error(format!(
@@ -157,6 +172,37 @@ pub fn check_for_update(current_version: &str) -> UpdateCheckOutcome {
     })
 }
 
+const MAX_APK_BYTES: u64 = 120 * 1024 * 1024;
+
+fn is_trusted_update_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let path = &rest[auth_end..];
+    let host = match authority.split_once(':') {
+        Some((h, port)) if port == "443" => h.to_ascii_lowercase(),
+        Some(_) => return false,
+        None => authority.to_ascii_lowercase(),
+    };
+    if host == "github.com" {
+        let prefix = format!("/{GITHUB_REPO}/");
+        return path.starts_with(&prefix);
+    }
+    host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com"
+}
+
 pub fn download_apk<F>(
     url: &str,
     cache_dir: &str,
@@ -166,16 +212,40 @@ pub fn download_apk<F>(
 where
     F: FnMut(u64, u64),
 {
+    if !is_trusted_update_url(url) {
+        return Err("Untrusted update download URL (HTTPS GitHub host required).".to_string());
+    }
+    if expected_size > MAX_APK_BYTES {
+        return Err("Update APK exceeds 120 MB safety limit.".to_string());
+    }
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(12))
         .timeout_read(Duration::from_secs(60))
         .build();
 
-    let resp = agent
-        .get(url)
-        .set("User-Agent", "Astryx-Rust-Launcher-Updater/1.0")
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
+    let mut cur_url = url.trim().to_string();
+    let mut resp_opt = None;
+    for _ in 0..=5 {
+        if !is_trusted_update_url(&cur_url) {
+            return Err("Untrusted redirect target during update download.".to_string());
+        }
+        let r = agent
+            .get(&cur_url)
+            .set("User-Agent", "Astryx-Rust-Launcher-Updater/1.0")
+            .call()
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = r.header("Location") else {
+                return Err("Redirect missing Location header.".to_string());
+            };
+            cur_url = loc.trim().to_string();
+            continue;
+        }
+        resp_opt = Some(r);
+        break;
+    }
+    let resp = resp_opt.ok_or_else(|| "Too many redirects during update download.".to_string())?;
 
     let content_len = resp
         .header("Content-Length")
@@ -214,6 +284,11 @@ where
         file.write_all(&buf[..n])
             .map_err(|e| format!("Storage write error: {e}"))?;
         downloaded += n as u64;
+        if downloaded > MAX_APK_BYTES {
+            drop(file);
+            let _ = fs::remove_file(&part_path);
+            return Err("Downloaded APK exceeded 120 MB safety limit.".to_string());
+        }
         if downloaded.saturating_sub(last_report) >= 128 * 1024 {
             last_report = downloaded;
             on_progress(downloaded, content_len.max(downloaded));
@@ -226,6 +301,10 @@ where
     if downloaded < 100_000 {
         let _ = fs::remove_file(&part_path);
         return Err("Downloaded APK was unexpectedly small.".to_string());
+    }
+    if expected_size > 0 && downloaded != expected_size {
+        let _ = fs::remove_file(&part_path);
+        return Err("Downloaded APK size mismatch.".to_string());
     }
 
     on_progress(downloaded, content_len.max(downloaded));

@@ -175,6 +175,31 @@ export const WALLPAPER_PRESETS: Record<
   },
 };
 
+function sanitizeHttpsCssUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /["'()\s]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeColor(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw ?? '').trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(trimmed)) return trimmed;
+  if (/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(\s*,\s*(0|1|0?\.\d+))?\s*\)$/.test(trimmed)) {
+    return trimmed;
+  }
+  return fallback;
+}
+
+function clampFinite(raw: number | undefined, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.min(max, Math.max(min, raw));
+}
+
 export function applyThemeCssVars(cfg: TvThemeConfig): void {
   const root = document.documentElement;
   const preset = WALLPAPER_PRESETS[cfg.wallpaper] ?? WALLPAPER_PRESETS['nebula-aurora'];
@@ -185,24 +210,27 @@ export function applyThemeCssVars(cfg: TvThemeConfig): void {
     cinematic: '0 12px 28px rgba(0,0,0,0.62)',
   };
 
-  const customUrl = (cfg.customWallpaperUrl ?? '').trim();
-  const dim = Math.min(0.85, Math.max(0.15, cfg.wallpaperDim ?? 0.45));
-  const bgValue = customUrl
-    ? `linear-gradient(rgba(6,7,14,${dim}), rgba(6,7,14,${Math.min(0.92, dim + 0.15)})), url("${customUrl.replace(/"/g, '')}") center/cover no-repeat`
+  const safeCustomUrl = sanitizeHttpsCssUrl(cfg.customWallpaperUrl ?? '');
+  const dim = clampFinite(cfg.wallpaperDim, 0.15, 0.85, 0.45);
+  const bgValue = safeCustomUrl
+    ? `linear-gradient(rgba(6,7,14,${dim}), rgba(6,7,14,${Math.min(0.92, dim + 0.15)})), url("${safeCustomUrl}") center/cover no-repeat`
     : preset.background;
 
   root.style.setProperty('--tv-wallpaper', bgValue);
-  root.style.setProperty('--tv-accent', cfg.accentColor);
-  root.style.setProperty('--tv-accent-2', cfg.accentSecondary);
-  const menuAlpha = cfg.menuTransparency === false ? 0.96 : Math.min(0.95, Math.max(0.3, cfg.menuOpacity ?? 0.68));
+  root.style.setProperty('--tv-accent', sanitizeColor(cfg.accentColor, preset.accent));
+  root.style.setProperty('--tv-accent-2', sanitizeColor(cfg.accentSecondary, preset.accent2));
+  const menuAlpha = cfg.menuTransparency === false ? 0.96 : clampFinite(cfg.menuOpacity, 0.3, 0.95, 0.68);
   const dockAlpha = cfg.menuTransparency === false ? 0.92 : Math.max(0.25, menuAlpha - 0.16);
-  root.style.setProperty('--tv-glass-blur', `${cfg.glassBlurPx}px`);
-  root.style.setProperty('--tv-glass-bg', `rgba(255, 255, 255, ${cfg.glassOpacity})`);
+  const glassBlurPx = clampFinite(cfg.glassBlurPx, 0, 40, 16);
+  const glassOpacity = clampFinite(cfg.glassOpacity, 0.02, 0.6, 0.1);
+  const tileRadiusPx = clampFinite(cfg.tileRadiusPx, 0, 36, 16);
+  root.style.setProperty('--tv-glass-blur', `${glassBlurPx}px`);
+  root.style.setProperty('--tv-glass-bg', `rgba(255, 255, 255, ${glassOpacity})`);
   root.style.setProperty('--tv-glass-bg-strong', `rgba(14, 18, 30, ${menuAlpha})`);
   root.style.setProperty('--tv-menu-bg', `rgba(14, 18, 30, ${menuAlpha})`);
   root.style.setProperty('--tv-dock-bg', `rgba(14, 18, 30, ${dockAlpha})`);
-  root.style.setProperty('--tv-shadow', shadowMap[cfg.shadowStrength]);
-  root.style.setProperty('--tv-tile-radius', `${cfg.tileRadiusPx}px`);
+  root.style.setProperty('--tv-shadow', shadowMap[cfg.shadowStrength] ?? shadowMap.deep);
+  root.style.setProperty('--tv-tile-radius', `${tileRadiusPx}px`);
   root.style.setProperty('--tv-heading-weight', cfg.boldTypography ? '900' : '700');
   root.style.setProperty('--tv-body-weight', cfg.boldTypography ? '700' : '500');
 }

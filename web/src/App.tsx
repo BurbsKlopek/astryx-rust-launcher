@@ -483,8 +483,19 @@ export default function App() {
 
   const handleApplyExternalMessages = useCallback(
     (messages: any[]) => {
+      if (!Array.isArray(messages)) return;
+      const safeMessages = messages.slice(0, 64).filter((m) => {
+        if (!m || typeof m !== 'object') return false;
+        const targetId =
+          m.createSurface?.surfaceId ??
+          m.updateComponents?.surfaceId ??
+          m.updateDataModel?.surfaceId ??
+          m.deleteSurface?.surfaceId;
+        return typeof targetId === 'string' && targetId.length > 0 && targetId !== HOME_SURFACE_ID;
+      });
+      if (safeMessages.length === 0) return;
       const toDelete: any[] = [];
-      for (const m of messages) {
+      for (const m of safeMessages) {
         const sid = m?.createSurface?.surfaceId;
         if (sid && processor.model.surfacesMap.has(sid)) {
           toDelete.push({ version: '1.0', deleteSurface: { surfaceId: sid } });
@@ -493,7 +504,7 @@ export default function App() {
       if (toDelete.length > 0) {
         processor.processMessages(toDelete);
       }
-      processor.processMessages(messages);
+      processor.processMessages(safeMessages);
       setSurfaces(Array.from(processor.model.surfacesMap.values()));
     },
     [processor],
@@ -558,17 +569,57 @@ export default function App() {
 
   const importBackup = useCallback(
     (raw: string) => {
+      const pickSafePrimitives = (src: Record<string, unknown>, template: Record<string, unknown>) => {
+        const out: Record<string, unknown> = {};
+        for (const key of Object.keys(template)) {
+          if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+          if (!Object.prototype.hasOwnProperty.call(src, key)) continue;
+          const val = src[key];
+          if (
+            typeof val === 'string' ||
+            (typeof val === 'number' && Number.isFinite(val)) ||
+            typeof val === 'boolean'
+          ) {
+            out[key] = val;
+          }
+        }
+        return out;
+      };
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed.favorites)) setFavorites(parsed.favorites);
-      if (parsed.themeConfig && typeof parsed.themeConfig === 'object') {
-        setThemeConfig((prev) => ({ ...prev, ...parsed.themeConfig }));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      if (Array.isArray(parsed.favorites)) {
+        const cleanFavs = parsed.favorites
+          .filter((item: unknown): item is string => typeof item === 'string' && item.length > 0 && item.length <= 128)
+          .slice(0, 64);
+        setFavorites(cleanFavs);
       }
-      if (parsed.launcherSettings && typeof parsed.launcherSettings === 'object') {
-        setLauncherSettings((prev) => ({ ...prev, ...parsed.launcherSettings }));
+      if (parsed.themeConfig && typeof parsed.themeConfig === 'object' && !Array.isArray(parsed.themeConfig)) {
+        setThemeConfig((prev) => ({
+          ...prev,
+          ...(pickSafePrimitives(parsed.themeConfig, prev as unknown as Record<string, unknown>) as Partial<typeof prev>),
+        }));
+      }
+      if (parsed.launcherSettings && typeof parsed.launcherSettings === 'object' && !Array.isArray(parsed.launcherSettings)) {
+        setLauncherSettings((prev) => ({
+          ...prev,
+          ...(pickSafePrimitives(parsed.launcherSettings, prev as unknown as Record<string, unknown>) as Partial<typeof prev>),
+        }));
       }
       if (typeof parsed.agentUrl === 'string') {
-        setAgentUrl(parsed.agentUrl);
-        androidBridge.setPreference('agentUrl', parsed.agentUrl);
+        const trimmedUrl = parsed.agentUrl.trim();
+        let validAgentUrl = '';
+        if (trimmedUrl.length > 0) {
+          try {
+            const u = new URL(trimmedUrl);
+            if (u.protocol === 'https:') {
+              validAgentUrl = u.toString();
+            }
+          } catch {
+            validAgentUrl = '';
+          }
+        }
+        setAgentUrl(validAgentUrl);
+        androidBridge.setPreference('agentUrl', validAgentUrl);
       }
       showToast('Launcher backup restored');
     },

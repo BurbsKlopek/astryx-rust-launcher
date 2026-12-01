@@ -19,6 +19,8 @@ import {
 
 export const ASTRYX_TV_CATALOG_ID = 'https://astryxtv.local/catalogs/tv-v1.json';
 
+const SAFE_BASIC_FUNCTIONS = BASIC_FUNCTIONS.filter((fn) => fn.name !== 'openUrl');
+
 export const astryxTvCatalog = new Catalog(
   ASTRYX_TV_CATALOG_ID,
   '1.0',
@@ -38,5 +40,5 @@ export const astryxTvCatalog = new Catalog(
     BadgeImpl,
     DividerImpl,
   ],
-  BASIC_FUNCTIONS,
+  SAFE_BASIC_FUNCTIONS,
 );

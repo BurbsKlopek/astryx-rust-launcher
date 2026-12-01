@@ -13,7 +13,7 @@ web/node_modules/
 web/dist/
 /vendor/
 
-# OS / IDE
+# OS / IDE / Secrets
 .DS_Store
 *.iml
 .idea/
@@ -21,3 +21,10 @@ web/dist/
 *.aab
 *.keystore
 *.jks
+*.p12
+*.pem
+*.key
+.env
+.env.*
+keystore.properties
+astryx_launcher_backup.json

@@ -50,11 +50,25 @@ pub fn post_interaction_json(api_key: &str, body: Value) -> Result<Value, String
         .send_json(body);
 
     match resp {
-        Ok(r) => r
-            .into_json()
-            .map_err(|e| format!("Failed to parse Gemini JSON: {e}")),
+        Ok(r) => {
+            use std::io::Read;
+            const MAX_GEMINI_RESP_BYTES: usize = 16 * 1024 * 1024;
+            let mut buf = Vec::new();
+            r.into_reader()
+                .take((MAX_GEMINI_RESP_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("Failed to read Gemini response: {e}"))?;
+            if buf.len() > MAX_GEMINI_RESP_BYTES {
+                return Err("Gemini response exceeded 16 MB safety limit.".to_string());
+            }
+            serde_json::from_slice(&buf)
+                .map_err(|e| format!("Failed to parse Gemini JSON: {e}"))
+        }
         Err(ureq::Error::Status(code, r)) => {
-            let err_body = r.into_string().unwrap_or_default();
+            use std::io::Read;
+            let mut err_buf = Vec::new();
+            let _ = r.into_reader().take(16 * 1024).read_to_end(&mut err_buf);
+            let err_body = String::from_utf8_lossy(&err_buf);
             let detail = serde_json::from_str::<Value>(&err_body)
                 .ok()
                 .and_then(|v| {
@@ -77,11 +91,12 @@ pub fn create_interaction(
     system_instruction: &str,
     previous_interaction_id: Option<&str>,
 ) -> Result<GeminiReply, String> {
-    let model_name = if model.trim().is_empty() {
-        DEFAULT_GEMINI_MODEL
-    } else {
-        model.trim()
-    };
+    let trimmed = model.trim();
+    let model_name = GEMINI_MODELS
+        .iter()
+        .copied()
+        .find(|&m| m == trimmed)
+        .unwrap_or(DEFAULT_GEMINI_MODEL);
 
     let mut body = json!({
         "model": model_name,

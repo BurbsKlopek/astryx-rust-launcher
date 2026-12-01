@@ -123,8 +123,14 @@ class AndroidTvBridge(private val context: Context) {
         }
     }
 
+    private fun isValidPackageName(pkg: String): Boolean {
+        return pkg.length in 1..128 &&
+            Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$").matches(pkg)
+    }
+
     @JavascriptInterface
     fun launchApp(packageName: String): Boolean {
+        if (!isValidPackageName(packageName)) return false
         val pm = context.packageManager
         val intent = pm.getLeanbackLaunchIntentForPackage(packageName)
             ?: pm.getLaunchIntentForPackage(packageName)
@@ -140,6 +146,7 @@ class AndroidTvBridge(private val context: Context) {
 
     @JavascriptInterface
     fun openAppInfo(packageName: String) {
+        if (!isValidPackageName(packageName)) return
         try {
             val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = Uri.parse("package:$packageName")
@@ -152,6 +159,7 @@ class AndroidTvBridge(private val context: Context) {
 
     @JavascriptInterface
     fun uninstallApp(packageName: String) {
+        if (!isValidPackageName(packageName)) return
         try {
             val intent = Intent(Intent.ACTION_DELETE).apply {
                 data = Uri.parse("package:$packageName")

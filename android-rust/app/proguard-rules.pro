@@ -11,3 +11,6 @@
 -keep class com.astryxtv.rustlauncher.BootReceiver {
     *;
 }
+-keep class com.astryxtv.rustlauncher.CastPlayerActivity {
+    *;
+}

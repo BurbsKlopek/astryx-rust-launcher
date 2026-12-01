@@ -121,13 +121,23 @@ interface Props {
   sceneOverride: WeatherSceneOverride;
 }
 
+function isSafePhotoUrl(raw: string): boolean {
+  if (!raw || /["'()\s]/.test(raw)) return false;
+  try {
+    return new URL(raw).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export const WeatherWallpaper: React.FC<Props> = ({ weather, sceneOverride }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sceneKey = useMemo(
     () => resolveScene(weather, sceneOverride),
     [weather, sceneOverride],
   );
-  const scene = SCENES[sceneKey];
+  const scene = SCENES[sceneKey] ?? SCENES['clear-night'];
+  const safePhotoBg = isSafePhotoUrl(scene.photoUrl) ? `url("${scene.photoUrl}")` : undefined;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -256,7 +266,7 @@ export const WeatherWallpaper: React.FC<Props> = ({ weather, sceneOverride }) =>
       <div
         key={sceneKey}
         className="tv-weather-photo"
-        style={{ backgroundImage: `url("${scene.photoUrl}")` }}
+        style={safePhotoBg ? { backgroundImage: safePhotoBg } : undefined}
       />
       {scene.effect === 'mist' && <div className="tv-weather-mist" />}
       {scene.effect === 'sun' && <div className="tv-weather-sunbeam" />}

@@ -2,12 +2,105 @@ use crate::theme::WeatherScene;
 use chrono::Local;
 use egui::ColorImage;
 use serde::Deserialize;
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const MAX_CITY_QUERY_BYTES: usize = 120;
+const MAX_WEATHER_JSON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_WALLPAPER_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IMAGE_DIM: u32 = 8192;
+pub const MAX_IMAGE_PIXELS: u64 = 33_554_432;
+const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+fn weather_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()
+}
+
+fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn fetch_bounded_url(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let resp = weather_agent().get(url).call().ok()?;
+    if let Some(cl) = resp.header("Content-Length").and_then(|s| s.parse::<usize>().ok()) {
+        if cl > max_bytes {
+            return None;
+        }
+    }
+    read_bounded(resp.into_reader(), max_bytes)
+}
+
+/// Verifies `path` resolves cleanly inside `cache_dir` and is a regular file within size limits.
+pub fn is_confined_regular_file(path: &str, cache_dir: &str) -> bool {
+    let p_trimmed = path.trim();
+    let c_trimmed = cache_dir.trim();
+    if p_trimmed.is_empty() || c_trimmed.is_empty() {
+        return false;
+    }
+    let Ok(canon_cache) = fs::canonicalize(c_trimmed) else {
+        return false;
+    };
+    let Ok(canon_target) = fs::canonicalize(p_trimmed) else {
+        return false;
+    };
+    if !canon_target.starts_with(&canon_cache) {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(&canon_target) else {
+        return false;
+    };
+    meta.is_file() && meta.len() <= MAX_WALLPAPER_BYTES as u64
+}
+
+/// Reads a regular file only if confined inside `cache_dir` and within `max_bytes`.
+fn read_confined_file(path: &str, cache_dir: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    if !is_confined_regular_file(path, cache_dir) {
+        return None;
+    }
+    let canon = fs::canonicalize(path.trim()).ok()?;
+    let file = File::open(canon).ok()?;
+    read_bounded(file, max_bytes)
+}
+
+/// Validates image format and decoded dimensions without allocating full pixel buffers.
+pub fn validate_image_header(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.is_empty() || bytes.len() > MAX_WALLPAPER_BYTES {
+        return Err("Image payload size out of bounds".to_string());
+    }
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| "Unsupported image container".to_string())?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|_| "Invalid or corrupted image header".to_string())?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM || (w as u64) * (h as u64) > MAX_IMAGE_PIXELS {
+        return Err(format!("Image dimensions {w}x{h} exceed safety limits"));
+    }
+    Ok((w, h))
+}
 
 #[derive(Debug, Clone)]
 pub struct HourlyItem {
     pub hour: String,
     pub temp_c: i32,
     pub precip_prob: i32,
+    #[allow(dead_code)]
     pub icon: &'static str,
 }
 
@@ -15,6 +108,7 @@ pub struct HourlyItem {
 pub struct DailyItem {
     pub day: String,
     pub condition: &'static str,
+    #[allow(dead_code)]
     pub icon: &'static str,
     pub low_c: i32,
     pub high_c: i32,
@@ -31,10 +125,12 @@ pub struct WeatherData {
     pub wind_kmh: i32,
     pub precip_prob: i32,
     pub condition: &'static str,
+    #[allow(dead_code)]
     pub icon: &'static str,
     pub scene: WeatherScene,
     pub sunrise: String,
     pub sunset: String,
+    #[allow(dead_code)]
     pub updated_hm: String,
     pub hourly: Vec<HourlyItem>,
     pub daily: Vec<DailyItem>,
@@ -121,8 +217,14 @@ struct GeoItem {
 }
 
 pub fn geocode_city(query: &str) -> Option<(String, f64, f64)> {
-    let q = query.trim();
-    if q.is_empty() {
+    let q: String = query
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CITY_QUERY_BYTES)
+        .collect();
+    let q = q.trim();
+    if q.is_empty() || q.len() > MAX_CITY_QUERY_BYTES {
         return None;
     }
     let encoded: String = q
@@ -136,7 +238,8 @@ pub fn geocode_city(query: &str) -> Option<(String, f64, f64)> {
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=1&language=en&format=json"
     );
-    let resp: GeoResp = ureq::get(&url).call().ok()?.into_json().ok()?;
+    let raw = fetch_bounded_url(&url, MAX_WEATHER_JSON_BYTES)?;
+    let resp: GeoResp = serde_json::from_slice(&raw).ok()?;
     let item = resp.results?.into_iter().next()?;
     let label = match item.country_code {
         Some(cc) if !cc.is_empty() => format!("{} · {}", item.name, cc),
@@ -146,6 +249,9 @@ pub fn geocode_city(query: &str) -> Option<(String, f64, f64)> {
 }
 
 pub fn fetch_weather_for(lat: f64, lon: f64) -> Option<WeatherData> {
+    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
         &current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code,is_day\
@@ -154,7 +260,8 @@ pub fn fetch_weather_for(lat: f64, lon: f64) -> Option<WeatherData> {
         &timezone=auto&forecast_days=5"
     );
 
-    let resp: OpenMeteoResp = ureq::get(&url).call().ok()?.into_json().ok()?;
+    let raw = fetch_bounded_url(&url, MAX_WEATHER_JSON_BYTES)?;
+    let resp: OpenMeteoResp = serde_json::from_slice(&raw).ok()?;
     let cur = resp.current?;
     let temp_c = cur.temperature_2m?.round() as i32;
     let feels_like_c = cur.apparent_temperature.unwrap_or(temp_c as f64).round() as i32;
@@ -332,47 +439,59 @@ pub fn fetch_wallpaper_image(
     scene: WeatherScene,
     blur_level: u8,
     custom_path: &str,
+    cache_dir: &str,
     lightweight: bool,
 ) -> Option<ColorImage> {
     if scene.is_procedural_shader() {
         return None;
     }
+    let resolved_cache = if cache_dir.trim().is_empty() {
+        crate::bridge::get_cache_dir()
+    } else {
+        cache_dir.trim().to_string()
+    };
     let is_live_sat = matches!(scene, WeatherScene::LiveUkSat | WeatherScene::LiveEarth);
-    let cache_path = format!(
-        "/data/user/0/com.astryxtv.rustlauncher/cache/wp_{scene:?}.bin"
-    );
+    let cache_path: PathBuf = Path::new(&resolved_cache).join(format!("wp_{scene:?}.bin"));
 
     let bytes = if scene == WeatherScene::CustomLocal {
-        if custom_path.is_empty() {
-            return None;
-        }
-        std::fs::read(custom_path).ok()?
+        read_confined_file(custom_path, &resolved_cache, MAX_WALLPAPER_BYTES)?
     } else if !is_live_sat {
-        if let Ok(cached) = std::fs::read(&cache_path) {
-            if !cached.is_empty() {
-                cached
+        let cached = if let Ok(meta) = fs::metadata(&cache_path) {
+            if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_WALLPAPER_BYTES as u64 {
+                File::open(&cache_path)
+                    .ok()
+                    .and_then(|f| read_bounded(f, MAX_WALLPAPER_BYTES))
             } else {
-                let resp = ureq::get(scene_photo_url(scene)).call().ok()?;
-                let mut b = Vec::new();
-                std::io::Read::read_to_end(&mut resp.into_reader(), &mut b).ok()?;
-                let _ = std::fs::write(&cache_path, &b);
-                b
+                None
             }
         } else {
-            let resp = ureq::get(scene_photo_url(scene)).call().ok()?;
-            let mut b = Vec::new();
-            std::io::Read::read_to_end(&mut resp.into_reader(), &mut b).ok()?;
-            let _ = std::fs::write(&cache_path, &b);
-            b
+            None
+        };
+        match cached {
+            Some(c) if !c.is_empty() => c,
+            _ => {
+                let b = fetch_bounded_url(scene_photo_url(scene), MAX_WALLPAPER_BYTES)?;
+                let _ = fs::create_dir_all(&resolved_cache);
+                let _ = fs::write(&cache_path, &b);
+                b
+            }
         }
     } else {
-        let resp = ureq::get(scene_photo_url(scene)).call().ok()?;
-        let mut b = Vec::new();
-        std::io::Read::read_to_end(&mut resp.into_reader(), &mut b).ok()?;
-        b
+        fetch_bounded_url(scene_photo_url(scene), MAX_WALLPAPER_BYTES)?
     };
 
-    let mut img = image::load_from_memory(&bytes).ok()?;
+    validate_image_header(&bytes).ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+
+    let mut reader = image::ImageReader::new(Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let mut img = reader.decode().ok()?;
+
     let (max_w, max_h, filt) = if lightweight {
         // Lightweight mode for older TVs / 1GB streaming sticks: ~60% lower VRAM & faster decode
         (1280, 720, image::imageops::FilterType::Triangle)
@@ -383,13 +502,16 @@ pub fn fetch_wallpaper_image(
     if img.width() > max_w || img.height() > max_h {
         img = img.resize(max_w, max_h, filt);
     }
-    if blur_level > 0 {
-        let w = img.width();
-        let h = img.height();
-        let small = img.resize(w / 4, h / 4, image::imageops::FilterType::Triangle);
-        let sigma = (blur_level as f32) * 1.4;
+    let blur_clamped = blur_level.min(5);
+    if blur_clamped > 0 {
+        let w = (img.width() / 4).max(1);
+        let h = (img.height() / 4).max(1);
+        let small = img.resize(w, h, image::imageops::FilterType::Triangle);
+        let sigma = (blur_clamped as f32) * 1.4;
         let blurred = small.blur(sigma);
-        img = blurred.resize_exact(w / 2, h / 2, image::imageops::FilterType::Triangle);
+        let out_w = (img.width() / 2).max(1);
+        let out_h = (img.height() / 2).max(1);
+        img = blurred.resize_exact(out_w, out_h, image::imageops::FilterType::Triangle);
     }
     let mut rgba = img.to_rgba8();
     let w = rgba.width() as usize;

@@ -1,13 +1,15 @@
 use crate::a2ui::{A2uiEngine, SAMPLE_A2UI_PAYLOAD};
-use crate::bridge::{self, TvAppInfo, TvSystemStatus};
+use crate::airplay::{AirPlayController, AIRPLAY_AUDIO_PORT};
+use crate::bridge::{self, CastEnvironmentInfo, CastPlaybackSnapshot, TvAppInfo, TvSystemStatus};
 use crate::gemini;
 use crate::theme::{
     AppFolder, AstryxThemeId, FocusAnimStyle, IconSize, LauncherConfig, LayoutStyle,
     ScreensaverStyle, SettingsViewMode, SortOrder, StartupMode, WeatherScene, ACCENT_PRESETS,
-    WEATHER_CITY_PRESETS,
+    AIRPLAY_NAME_PRESETS, WEATHER_CITY_PRESETS,
 };
 use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome};
 use crate::weather::{self, WeatherData};
+use crate::weather_fx::{self, WeatherFxParams};
 use crate::web_server::{self, WebCmd, WEB_COMPANION_PORT};
 use chrono::{Local, Timelike};
 use egui::{
@@ -15,26 +17,48 @@ use egui::{
     ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PREF_CONFIG_KEY: &str = "astryx_rust_config_v1";
 const DONATE_URL: &str = "https://buymeacoffee.com/burbsklopek";
 
+struct FlagGuard(Arc<AtomicBool>);
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn sanitize_line(s: &str, max_chars: usize) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max_chars).collect()
+}
+
 enum BgMsg {
     AppsLoaded(Vec<TvAppInfo>),
-    IconLoaded(String, ColorImage),
+    IconDone(String, Option<ColorImage>),
     StatusLoaded(TvSystemStatus, bool, bool), // (status, is_home, is_music_active)
     WeatherLoaded(WeatherData),
     CityGeocoded(String, f64, f64),
-    WallpaperLoaded(WeatherScene, u8, ColorImage),
+    WallpaperDone(u64, WeatherScene, u8, Option<String>, Option<ColorImage>),
     RamCleared(i32, i32), // (before_mb, after_mb)
     UpdateChecked(UpdateCheckOutcome, bool), // (outcome, silent)
     UpdateDownloadProgress(u64, u64),
     UpdateDownloadDone(Result<String, String>),
-    GeminiReplied(Result<gemini::GeminiReply, String>),
+    GeminiReplied {
+        is_web: bool,
+        result: Result<gemini::GeminiReply, String>,
+    },
     GeminiA2uiReady(Result<String, String>),
+    CastEnvLoaded(CastEnvironmentInfo),
+    CastPlaybackLoaded(CastPlaybackSnapshot),
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +114,8 @@ enum ActiveModal {
     A2ui,
     AppContext(String), // package_name
     RenameApp(String),  // package_name
+    SettingsQuickMenu,
+    CastHub,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +146,10 @@ pub struct AstryxTvApp {
     icon_loading: HashSet<String>,
     wallpaper_tex: Option<(WeatherScene, u8, TextureHandle)>,
     wallpaper_loading: Option<(WeatherScene, u8)>,
+    wallpaper_in_flight: bool,
+    wallpaper_gen: u64,
+    pending_wallpaper_reload: bool,
+    pending_custom_wallpaper: Option<String>,
 
     // A2UI & Gemini AI (Voice-First by default)
     a2ui: A2uiEngine,
@@ -128,9 +158,16 @@ pub struct AstryxTvApp {
     gemini_prompt: String,
     gemini_reply: String,
     gemini_last_id: Option<String>,
+    gemini_web_last_id: Option<String>,
     gemini_busy: bool,
     gemini_text_mode: bool,
     gemini_listening: bool,
+
+    // AirPlay, Phone Companion & Google Cast
+    airplay: AirPlayController,
+    web_companion: web_server::WebCompanionController,
+    cast_env: CastEnvironmentInfo,
+    cast_playback: CastPlaybackSnapshot,
 
     // Internal OTA Updater
     app_version: String,
@@ -169,8 +206,15 @@ pub struct AstryxTvApp {
     // Async messaging & timers
     tx: Sender<BgMsg>,
     rx: Receiver<BgMsg>,
+    web_tx: SyncSender<WebCmd>,
     web_rx: Receiver<WebCmd>,
     config_snapshot: Arc<Mutex<String>>,
+    loading_apps: Arc<AtomicBool>,
+    loading_status: Arc<AtomicBool>,
+    loading_cast_env: Arc<AtomicBool>,
+    clearing_ram: Arc<AtomicBool>,
+    loading_weather: Arc<AtomicBool>,
+    geocoding_city: Arc<AtomicBool>,
     last_input_at: Instant,
     ambient_active: bool,
     active_folder_idx: Option<usize>,
@@ -225,17 +269,20 @@ impl AstryxTvApp {
         cc.egui_ctx.set_visuals(visuals);
 
         // Load saved config
+        let cache_dir = bridge::get_cache_dir();
         let saved = bridge::get_pref(PREF_CONFIG_KEY);
-        let config: LauncherConfig = if !saved.is_empty() {
+        let mut config: LauncherConfig = if !saved.is_empty() {
             serde_json::from_str(&saved).unwrap_or_default()
         } else {
             LauncherConfig::default()
         };
+        config.sanitize(&cache_dir, &[]);
 
         let (tx, rx) = mpsc::channel();
-        let (web_tx, web_rx) = mpsc::channel();
+        let (web_tx, web_rx) = mpsc::sync_channel(64);
         let now = Instant::now();
-        let config_json = serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_string());
+        let config_json =
+            serde_json::to_string_pretty(&config.sanitized_for_export()).unwrap_or_else(|_| "{}".to_string());
         let config_snapshot = Arc::new(Mutex::new(config_json));
         let local_ip = bridge::get_local_ip();
         let web_enabled = config.web_companion_enabled;
@@ -259,22 +306,31 @@ impl AstryxTvApp {
             status: TvSystemStatus::default(),
             is_default_home: false,
             is_music_active: false,
-            local_ip,
+            local_ip: local_ip.clone(),
             weather: None,
             use_fahrenheit: false,
             icon_textures: HashMap::new(),
             icon_loading: HashSet::new(),
             wallpaper_tex: None,
             wallpaper_loading: None,
+            wallpaper_in_flight: false,
+            wallpaper_gen: 1,
+            pending_wallpaper_reload: false,
+            pending_custom_wallpaper: None,
             a2ui: A2uiEngine::default(),
             a2ui_input: SAMPLE_A2UI_PAYLOAD.to_string(),
             a2ui_feedback: String::new(),
             gemini_prompt: "Suggest 3 great shows or movies to watch tonight".to_string(),
             gemini_reply: String::new(),
             gemini_last_id: None,
+            gemini_web_last_id: None,
             gemini_busy: false,
             gemini_text_mode: false,
             gemini_listening: false,
+            airplay: AirPlayController::new(),
+            web_companion: web_server::WebCompanionController::new(),
+            cast_env: CastEnvironmentInfo::default(),
+            cast_playback: CastPlaybackSnapshot::default(),
             app_version: bridge::get_app_version(),
             display_hz: bridge::get_refresh_rate(),
             fps_frame_count: 0,
@@ -311,8 +367,15 @@ impl AstryxTvApp {
             toast: None,
             tx,
             rx,
+            web_tx: web_tx.clone(),
             web_rx,
             config_snapshot: config_snapshot.clone(),
+            loading_apps: Arc::new(AtomicBool::new(false)),
+            loading_status: Arc::new(AtomicBool::new(false)),
+            loading_cast_env: Arc::new(AtomicBool::new(false)),
+            clearing_ram: Arc::new(AtomicBool::new(false)),
+            loading_weather: Arc::new(AtomicBool::new(false)),
+            geocoding_city: Arc::new(AtomicBool::new(false)),
             last_input_at: now,
             ambient_active: false,
             active_folder_idx: None,
@@ -326,13 +389,25 @@ impl AstryxTvApp {
         };
 
         if web_enabled {
-            web_server::spawn(
+            app.web_companion.start(
                 web_tx,
                 cc.egui_ctx.clone(),
-                bridge::get_cache_dir(),
+                cache_dir.clone(),
                 config_snapshot,
+                &local_ip,
             );
         }
+        if app.config.airplay_enabled {
+            app.airplay.start(
+                &app.config.airplay_name,
+                cache_dir,
+                cc.egui_ctx.clone(),
+                app.config.airplay_video_enabled,
+                local_ip,
+            );
+        }
+        bridge::refresh_google_cast_discovery();
+        app.spawn_refresh_cast_env(cc.egui_ctx.clone());
         if app.config.auto_clear_ram_on_home {
             app.spawn_clear_ram(cc.egui_ctx.clone());
         }
@@ -354,7 +429,7 @@ impl AstryxTvApp {
         if let Ok(json) = serde_json::to_string(&self.config) {
             bridge::set_pref(PREF_CONFIG_KEY, &json);
         }
-        if let Ok(pretty) = serde_json::to_string_pretty(&self.config) {
+        if let Ok(pretty) = serde_json::to_string_pretty(&self.config.sanitized_for_export()) {
             if let Ok(mut g) = self.config_snapshot.lock() {
                 *g = pretty;
             }
@@ -412,6 +487,16 @@ impl AstryxTvApp {
     }
 
     fn open_modal(&mut self, modal: ActiveModal) {
+        if matches!(
+            modal,
+            ActiveModal::PhoneCompanion
+                | ActiveModal::CastHub
+                | ActiveModal::GeminiSettings
+                | ActiveModal::A2ui
+        ) {
+            self.local_ip = bridge::get_local_ip();
+            self.web_companion.set_local_ip(&self.local_ip);
+        }
         if modal == ActiveModal::Settings && self.modal == ActiveModal::None {
             self.settings_tab = 0;
             self.settings_zone = SettingsZone::List;
@@ -429,6 +514,8 @@ impl AstryxTvApp {
         self.modal_wait_key_release = true;
         self.modal_focus_changed = true;
         self.modal_opened_at = Instant::now();
+        self.select_down_since = None;
+        self.select_long_triggered = false;
     }
 
     fn close_modal_step(&mut self) {
@@ -486,6 +573,72 @@ impl AstryxTvApp {
         }
     }
 
+    fn companion_url(&self, fragment: &str) -> String {
+        let tok = self.web_companion.token();
+        let mut url = format!("http://{}:{WEB_COMPANION_PORT}/", self.local_ip);
+        if !tok.is_empty() {
+            url.push_str("?token=");
+            url.push_str(&tok);
+        }
+        if !fragment.is_empty() {
+            if !fragment.starts_with('#') {
+                url.push('#');
+            }
+            url.push_str(fragment);
+        }
+        url
+    }
+
+    fn invalidate_wallpaper(&mut self) {
+        self.wallpaper_gen = self.wallpaper_gen.wrapping_add(1);
+        self.wallpaper_tex = None;
+        self.wallpaper_loading = None;
+        self.pending_wallpaper_reload = true;
+    }
+
+    fn apply_restored_config(
+        &mut self,
+        mut cfg: LauncherConfig,
+        ctx: &egui::Context,
+        allow_key_overwrite: bool,
+    ) {
+        if !allow_key_overwrite || cfg.gemini_api_key.trim().is_empty() {
+            cfg.gemini_api_key = self.config.gemini_api_key.clone();
+        }
+        let cache_dir = bridge::get_cache_dir();
+        cfg.sanitize(&cache_dir, &self.apps);
+        self.config = cfg;
+        self.gemini_last_id = None;
+        self.gemini_web_last_id = None;
+        self.pending_custom_wallpaper = None;
+        self.save_config();
+        self.spawn_load_weather(ctx.clone());
+        self.invalidate_wallpaper();
+        self.ensure_wallpaper(ctx.clone());
+        if self.config.airplay_enabled {
+            self.airplay.start(
+                &self.config.airplay_name,
+                cache_dir.clone(),
+                ctx.clone(),
+                self.config.airplay_video_enabled,
+                self.local_ip.clone(),
+            );
+        } else {
+            self.airplay.stop();
+        }
+        if self.config.web_companion_enabled {
+            self.web_companion.start(
+                self.web_tx.clone(),
+                ctx.clone(),
+                cache_dir,
+                self.config_snapshot.clone(),
+                &self.local_ip,
+            );
+        } else {
+            self.web_companion.stop();
+        }
+    }
+
     fn force_refresh_all(&mut self, ctx: &egui::Context) {
         self.spawn_load_apps(ctx.clone());
         self.spawn_load_status(ctx.clone());
@@ -493,16 +646,24 @@ impl AstryxTvApp {
         let sc = self.active_scene();
         if matches!(sc, WeatherScene::LiveUkSat | WeatherScene::LiveEarth) {
             self.last_sat_refresh = Instant::now();
-            self.wallpaper_loading = None;
-            self.wallpaper_tex = None;
+            self.invalidate_wallpaper();
             self.ensure_wallpaper(ctx.clone());
         }
         self.show_toast("Refreshed apps, weather & live wallpaper");
     }
 
     fn spawn_load_apps(&self, ctx: egui::Context) {
+        if self
+            .loading_apps
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = self.loading_apps.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let _guard = FlagGuard(guard_flag);
             let apps = bridge::get_installed_apps();
             let _ = tx.send(BgMsg::AppsLoaded(apps));
             ctx.request_repaint();
@@ -511,21 +672,63 @@ impl AstryxTvApp {
 
     fn spawn_load_status(&mut self, ctx: egui::Context) {
         self.last_status_poll = Instant::now();
+        if self
+            .loading_status
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = self.loading_status.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let _guard = FlagGuard(guard_flag);
             let status = bridge::get_system_status();
             let is_home = bridge::is_default_home();
             let music = bridge::is_music_active();
+            let cast_env = bridge::get_cast_environment();
+            let cast_pb = bridge::get_cast_playback();
             let _ = tx.send(BgMsg::StatusLoaded(status, is_home, music));
+            let _ = tx.send(BgMsg::CastEnvLoaded(cast_env));
+            let _ = tx.send(BgMsg::CastPlaybackLoaded(cast_pb));
+            ctx.request_repaint();
+        });
+    }
+
+    fn spawn_refresh_cast_env(&self, ctx: egui::Context) {
+        if self
+            .loading_cast_env
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = self.loading_cast_env.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _guard = FlagGuard(guard_flag);
+            let env = bridge::get_cast_environment();
+            let pb = bridge::get_cast_playback();
+            let _ = tx.send(BgMsg::CastEnvLoaded(env));
+            let _ = tx.send(BgMsg::CastPlaybackLoaded(pb));
             ctx.request_repaint();
         });
     }
 
     fn spawn_clear_ram(&mut self, ctx: egui::Context) {
+        if self
+            .clearing_ram
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = self.clearing_ram.clone();
         let before = self.status.ram_free_mb;
         let tx = self.tx.clone();
         self.show_toast("Clearing background RAM...");
         std::thread::spawn(move || {
+            let _guard = FlagGuard(guard_flag);
             let after = bridge::clear_ram();
             let _ = tx.send(BgMsg::RamCleared(before, after));
             ctx.request_repaint();
@@ -603,10 +806,19 @@ impl AstryxTvApp {
 
     fn spawn_load_weather(&mut self, ctx: egui::Context) {
         self.last_weather_poll = Instant::now();
+        if self
+            .loading_weather
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard_flag = self.loading_weather.clone();
         let lat = self.config.weather_lat;
         let lon = self.config.weather_lon;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let _guard = FlagGuard(guard_flag);
             if let Some(w) = weather::fetch_weather_for(lat, lon) {
                 let _ = tx.send(BgMsg::WeatherLoaded(w));
                 ctx.request_repaint();
@@ -615,30 +827,53 @@ impl AstryxTvApp {
     }
 
     fn ensure_wallpaper(&mut self, ctx: egui::Context) {
-        let scene = self.active_scene();
+        let scene = if self.pending_custom_wallpaper.is_some() {
+            WeatherScene::CustomLocal
+        } else {
+            self.active_scene()
+        };
         if scene.is_procedural_shader() {
             self.wallpaper_tex = None;
             self.wallpaper_loading = None;
+            self.pending_wallpaper_reload = false;
             return;
         }
         let blur = self.config.bg_blur;
-        if let Some((loaded_scene, loaded_blur, _)) = &self.wallpaper_tex {
-            if *loaded_scene == scene && *loaded_blur == blur {
-                return;
+        if self.pending_custom_wallpaper.is_none() {
+            if let Some((loaded_scene, loaded_blur, _)) = &self.wallpaper_tex {
+                if *loaded_scene == scene && *loaded_blur == blur {
+                    return;
+                }
             }
         }
-        if self.wallpaper_loading == Some((scene, blur)) {
+        if self.wallpaper_in_flight {
+            self.pending_wallpaper_reload = true;
             return;
         }
+        if self.wallpaper_loading == Some((scene, blur)) && self.pending_custom_wallpaper.is_none() {
+            return;
+        }
+        self.wallpaper_in_flight = true;
+        self.pending_wallpaper_reload = false;
         self.wallpaper_loading = Some((scene, blur));
-        let custom_path = self.config.custom_wallpaper_path.clone();
+        let gen = self.wallpaper_gen;
+        let custom_commit = self.pending_custom_wallpaper.clone();
+        let custom_path = custom_commit
+            .clone()
+            .unwrap_or_else(|| self.config.custom_wallpaper_path.clone());
+        let cache_dir = bridge::get_cache_dir();
         let lightweight = self.config.lightweight_mode;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            if let Some(img) = weather::fetch_wallpaper_image(scene, blur, &custom_path, lightweight) {
-                let _ = tx.send(BgMsg::WallpaperLoaded(scene, blur, img));
-                ctx.request_repaint();
-            }
+            let img = weather::fetch_wallpaper_image(
+                scene,
+                blur,
+                &custom_path,
+                &cache_dir,
+                lightweight,
+            );
+            let _ = tx.send(BgMsg::WallpaperDone(gen, scene, blur, custom_commit, img));
+            ctx.request_repaint();
         });
     }
 
@@ -651,10 +886,9 @@ impl AstryxTvApp {
         let pkg_owned = pkg.to_string();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            if let Some(img) = bridge::get_app_icon_circular(&pkg_owned) {
-                let _ = tx.send(BgMsg::IconLoaded(pkg_owned, img));
-                ctx_clone.request_repaint();
-            }
+            let img = bridge::get_app_icon_circular(&pkg_owned);
+            let _ = tx.send(BgMsg::IconDone(pkg_owned, img));
+            ctx_clone.request_repaint();
         });
     }
 
@@ -682,22 +916,23 @@ impl AstryxTvApp {
                         let ctx_c = ctx.clone();
                         std::thread::spawn(move || {
                             for pkg in pkgs {
-                                if let Some(img) = bridge::get_app_icon_circular(&pkg) {
-                                    let _ = tx.send(BgMsg::IconLoaded(pkg, img));
-                                    ctx_c.request_repaint();
-                                }
+                                let img = bridge::get_app_icon_circular(&pkg);
+                                let _ = tx.send(BgMsg::IconDone(pkg, img));
+                                ctx_c.request_repaint();
                             }
                         });
                     }
                 }
-                BgMsg::IconLoaded(pkg, img) => {
+                BgMsg::IconDone(pkg, img) => {
                     self.icon_loading.remove(&pkg);
-                    let tex = ctx.load_texture(
-                        format!("icon_{pkg}"),
-                        img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.icon_textures.insert(pkg, tex);
+                    if let Some(img) = img {
+                        let tex = ctx.load_texture(
+                            format!("icon_{pkg}"),
+                            img,
+                            TextureOptions::LINEAR,
+                        );
+                        self.icon_textures.insert(pkg, tex);
+                    }
                 }
                 BgMsg::StatusLoaded(st, is_home, music) => {
                     self.status = st;
@@ -716,16 +951,47 @@ impl AstryxTvApp {
                     self.spawn_load_weather(ctx.clone());
                     self.show_toast(format!("Weather set to {label}"));
                 }
-                BgMsg::WallpaperLoaded(scene, blur, img) => {
+                BgMsg::WallpaperDone(gen, scene, blur, custom_commit, img) => {
+                    self.wallpaper_in_flight = false;
                     if self.wallpaper_loading == Some((scene, blur)) {
                         self.wallpaper_loading = None;
                     }
-                    let tex = ctx.load_texture(
-                        format!("wp_{scene:?}_{blur}"),
-                        img,
-                        TextureOptions::LINEAR,
-                    );
-                    self.wallpaper_tex = Some((scene, blur, tex));
+                    let is_current = gen == self.wallpaper_gen;
+                    if let Some(custom_path) = custom_commit {
+                        if self.pending_custom_wallpaper.as_deref() == Some(custom_path.as_str()) {
+                            self.pending_custom_wallpaper = None;
+                        }
+                        if is_current {
+                            if let Some(img) = img {
+                                self.config.custom_wallpaper_path = custom_path;
+                                self.config.weather_scene = WeatherScene::CustomLocal;
+                                self.save_config();
+                                let tex = ctx.load_texture(
+                                    format!("wp_{scene:?}_{blur}"),
+                                    img,
+                                    TextureOptions::LINEAR,
+                                );
+                                self.wallpaper_tex = Some((scene, blur, tex));
+                                self.show_toast("Applied custom 4K wallpaper!");
+                            } else {
+                                let _ = std::fs::remove_file(&custom_path);
+                                self.show_toast("Wallpaper image invalid or unreadable");
+                            }
+                        }
+                    } else if is_current && scene == self.active_scene() {
+                        if let Some(img) = img {
+                            let tex = ctx.load_texture(
+                                format!("wp_{scene:?}_{blur}"),
+                                img,
+                                TextureOptions::LINEAR,
+                            );
+                            self.wallpaper_tex = Some((scene, blur, tex));
+                        }
+                    }
+                    if self.pending_wallpaper_reload {
+                        self.pending_wallpaper_reload = false;
+                        self.ensure_wallpaper(ctx.clone());
+                    }
                 }
                 BgMsg::RamCleared(before, after) => {
                     if after > 0 {
@@ -779,12 +1045,16 @@ impl AstryxTvApp {
                         self.show_toast(format!("Update failed: {e}"));
                     }
                 },
-                BgMsg::GeminiReplied(res) => {
+                BgMsg::GeminiReplied { is_web, result } => {
                     self.gemini_busy = false;
-                    match res {
+                    match result {
                         Ok(reply) => {
                             if !reply.interaction_id.is_empty() {
-                                self.gemini_last_id = Some(reply.interaction_id);
+                                if is_web {
+                                    self.gemini_web_last_id = Some(reply.interaction_id);
+                                } else {
+                                    self.gemini_last_id = Some(reply.interaction_id);
+                                }
                             }
                             let text_copy = reply.text.clone();
                             self.gemini_reply = reply.text;
@@ -834,6 +1104,12 @@ impl AstryxTvApp {
                         }
                     }
                 }
+                BgMsg::CastEnvLoaded(env) => {
+                    self.cast_env = env;
+                }
+                BgMsg::CastPlaybackLoaded(pb) => {
+                    self.cast_playback = pb;
+                }
             }
         }
 
@@ -860,14 +1136,22 @@ impl AstryxTvApp {
                 }
                 WebCmd::TriggerSleep => bridge::trigger_sleep(),
                 WebCmd::SetCity(q) => {
-                    let tx = self.tx.clone();
-                    let ctx_c = ctx.clone();
-                    std::thread::spawn(move || {
-                        if let Some((lbl, lat, lon)) = weather::geocode_city(&q) {
-                            let _ = tx.send(BgMsg::CityGeocoded(lbl, lat, lon));
-                            ctx_c.request_repaint();
-                        }
-                    });
+                    if self
+                        .geocoding_city
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let guard_flag = self.geocoding_city.clone();
+                        let tx = self.tx.clone();
+                        let ctx_c = ctx.clone();
+                        std::thread::spawn(move || {
+                            let _guard = FlagGuard(guard_flag);
+                            if let Some((lbl, lat, lon)) = weather::geocode_city(&q) {
+                                let _ = tx.send(BgMsg::CityGeocoded(lbl, lat, lon));
+                                ctx_c.request_repaint();
+                            }
+                        });
+                    }
                 }
                 WebCmd::SetTheme(name) => {
                     self.config.astryx_theme = match name.as_str() {
@@ -886,29 +1170,41 @@ impl AstryxTvApp {
                         "DeepSpace" => WeatherScene::DeepSpace,
                         "LiveEarth" => WeatherScene::LiveEarth,
                         "LiveUkSat" => WeatherScene::LiveUkSat,
+                        "Rain" => WeatherScene::Rain,
+                        "Storm" => WeatherScene::Storm,
+                        "Snow" => WeatherScene::Snow,
+                        "Fog" => WeatherScene::Fog,
+                        "Cloudy" => WeatherScene::Cloudy,
+                        "Golden" => WeatherScene::Golden,
+                        "ClearDay" => WeatherScene::ClearDay,
+                        "ClearNight" => WeatherScene::ClearNight,
                         _ => WeatherScene::Auto,
                     };
+                    self.pending_custom_wallpaper = None;
+                    self.invalidate_wallpaper();
                     self.save_config();
                     self.ensure_wallpaper(ctx.clone());
                     self.show_toast(format!("Wallpaper: {}", self.config.weather_scene.label()));
                 }
                 WebCmd::CustomWallpaperUploaded(path) => {
-                    self.config.custom_wallpaper_path = path;
-                    self.config.weather_scene = WeatherScene::CustomLocal;
-                    self.wallpaper_tex = None;
-                    self.wallpaper_loading = None;
-                    self.save_config();
-                    self.ensure_wallpaper(ctx.clone());
-                    self.show_toast("Applied custom 4K wallpaper!");
+                    if weather::is_confined_regular_file(&path, &bridge::get_cache_dir()) {
+                        self.pending_custom_wallpaper = Some(path.clone());
+                        self.invalidate_wallpaper();
+                        self.ensure_wallpaper(ctx.clone());
+                    } else {
+                        self.show_toast("Rejected invalid wallpaper path");
+                    }
                 }
                 WebCmd::PushA2ui(payload) => {
-                    if let Ok(n) = self.a2ui.process_json(&payload) {
-                        self.show_toast(format!("A2UI: Applied {n} surface message(s)"));
+                    match self.a2ui.process_json(&payload) {
+                        Ok(n) => self.show_toast(format!("A2UI: Applied {n} surface message(s)")),
+                        Err(e) => self.show_toast(format!("A2UI rejected: {e}")),
                     }
                 }
                 WebCmd::SetGeminiKey(key) => {
                     self.config.gemini_api_key = key;
                     self.gemini_last_id = None;
+                    self.gemini_web_last_id = None;
                     self.save_config();
                     self.show_toast(if self.config.gemini_api_key.is_empty() {
                         "Cleared Gemini API key"
@@ -917,29 +1213,40 @@ impl AstryxTvApp {
                     });
                 }
                 WebCmd::SetGeminiModel(model) => {
-                    if !model.is_empty() {
+                    if gemini::GEMINI_MODELS.iter().any(|&m| m == model) {
                         self.config.gemini_model = model;
                         self.gemini_last_id = None;
+                        self.gemini_web_last_id = None;
                         self.save_config();
                         self.show_toast(format!("Gemini model: {}", self.config.gemini_model));
+                    } else {
+                        self.show_toast("Rejected unsupported Gemini model");
                     }
                 }
                 WebCmd::AskGemini(prompt) => {
                     if !self.config.gemini_enabled {
                         self.show_toast("Gemini AI is disabled in Settings");
                     } else {
+                        if self.gemini_listening {
+                            let _ = bridge::stop_voice_recording();
+                            self.gemini_listening = false;
+                        }
                         self.gemini_prompt = prompt.clone();
                         self.open_modal(ActiveModal::Gemini);
-                        self.spawn_ask_gemini(ctx.clone(), prompt);
+                        self.spawn_ask_gemini(ctx.clone(), prompt, true);
                     }
                 }
                 WebCmd::AskGeminiVoice(audio_bytes, mime) => {
                     if !self.config.gemini_enabled {
                         self.show_toast("Gemini AI is disabled in Settings");
                     } else {
+                        if self.gemini_listening {
+                            let _ = bridge::stop_voice_recording();
+                            self.gemini_listening = false;
+                        }
                         self.gemini_text_mode = false;
                         self.open_modal(ActiveModal::Gemini);
-                        self.spawn_ask_gemini_voice(ctx.clone(), audio_bytes, mime);
+                        self.spawn_ask_gemini_voice(ctx.clone(), audio_bytes, mime, true);
                     }
                 }
                 WebCmd::GeminiA2ui(prompt) => {
@@ -966,11 +1273,62 @@ impl AstryxTvApp {
                 }
                 WebCmd::ImportConfigJson(json) => {
                     if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&json) {
-                        self.config = cfg;
-                        self.save_config();
-                        self.spawn_load_weather(ctx.clone());
-                        self.ensure_wallpaper(ctx.clone());
+                        self.apply_restored_config(cfg, ctx, false);
                         self.show_toast("Restored backup configuration!");
+                    }
+                }
+                WebCmd::CastVideoUrl(_url, title) => {
+                    self.spawn_refresh_cast_env(ctx.clone());
+                    self.show_toast(format!("Casting: {title}"));
+                }
+                WebCmd::CastPhotoUploaded(_path) => {
+                    self.spawn_refresh_cast_env(ctx.clone());
+                    self.show_toast("Displaying cast photo on TV");
+                }
+                WebCmd::CastPlayPause => {
+                    self.spawn_refresh_cast_env(ctx.clone());
+                }
+                WebCmd::CastStop => {
+                    self.spawn_refresh_cast_env(ctx.clone());
+                    self.show_toast("Stopped Cast session");
+                }
+                WebCmd::ToggleAirPlay => {
+                    self.config.airplay_enabled = !self.config.airplay_enabled;
+                    if self.config.airplay_enabled {
+                        self.airplay.start(
+                            &self.config.airplay_name,
+                            bridge::get_cache_dir(),
+                            ctx.clone(),
+                            self.config.airplay_video_enabled,
+                            self.local_ip.clone(),
+                        );
+                        self.show_toast(format!(
+                            "AirPlay ON ({})",
+                            self.config.airplay_name
+                        ));
+                    } else {
+                        self.airplay.stop();
+                        self.show_toast("AirPlay Receiver OFF");
+                    }
+                    self.save_config();
+                }
+                WebCmd::SetAirPlayName(name) => {
+                    let clean_name = sanitize_line(&name, 48);
+                    if clean_name.is_empty() {
+                        self.show_toast("Rejected invalid AirPlay name");
+                    } else {
+                        self.config.airplay_name = clean_name.clone();
+                        if self.config.airplay_enabled {
+                            self.airplay.start(
+                                &self.config.airplay_name,
+                                bridge::get_cache_dir(),
+                                ctx.clone(),
+                                self.config.airplay_video_enabled,
+                                self.local_ip.clone(),
+                            );
+                        }
+                        self.save_config();
+                        self.show_toast(format!("AirPlay Name: {clean_name}"));
                     }
                 }
             }
@@ -978,16 +1336,21 @@ impl AstryxTvApp {
     }
 
     fn tv_context_summary(&self) -> String {
+        let city = sanitize_line(&self.config.weather_city, 64);
         let w = self
             .weather
             .as_ref()
-            .map(|w| format!("{}, {} ({}°C)", self.config.weather_city, w.condition, w.temp_c))
-            .unwrap_or_else(|| self.config.weather_city.clone());
+            .map(|w| {
+                let cond = sanitize_line(&w.condition, 32);
+                format!("{city}, {cond} ({}°C)", w.temp_c)
+            })
+            .unwrap_or(city);
         let fav_names: Vec<String> = self
             .cached_favs
             .iter()
             .take(6)
-            .map(|a| self.display_label(a))
+            .map(|a| sanitize_line(&self.display_label(a), 40))
+            .filter(|s| !s.is_empty())
             .collect();
         format!(
             "Time: {} {}; Weather: {}; Installed apps: {}; Pinned apps: [{}]",
@@ -1030,10 +1393,16 @@ impl AstryxTvApp {
             self.a2ui_feedback = "Didn't catch that — press Speak and talk closer to the mic".to_string();
             return;
         }
-        self.spawn_ask_gemini_voice(ctx, wav, "audio/wav".to_string());
+        self.spawn_ask_gemini_voice(ctx, wav, "audio/wav".to_string(), false);
     }
 
-    fn spawn_ask_gemini_voice(&mut self, ctx: egui::Context, audio: Vec<u8>, mime: String) {
+    fn spawn_ask_gemini_voice(
+        &mut self,
+        ctx: egui::Context,
+        audio: Vec<u8>,
+        mime: String,
+        is_web: bool,
+    ) {
         if !self.config.gemini_enabled {
             self.a2ui_feedback = "Gemini AI is disabled in Settings".to_string();
             self.show_toast("Gemini AI is disabled in Settings");
@@ -1044,13 +1413,17 @@ impl AstryxTvApp {
         }
         let api_key = self.config.gemini_api_key.clone();
         let model = self.config.gemini_model.clone();
-        let prev_id = self.gemini_last_id.clone();
+        let prev_id = if is_web {
+            self.gemini_web_last_id.clone()
+        } else {
+            self.gemini_last_id.clone()
+        };
         let tv_ctx = self.tv_context_summary();
         let tx = self.tx.clone();
         self.gemini_busy = true;
         self.a2ui_feedback = format!("✦ Gemini ({model}) processing voice...");
         std::thread::spawn(move || {
-            let res = gemini::ask_tv_voice_assistant(
+            let result = gemini::ask_tv_voice_assistant(
                 &api_key,
                 &model,
                 &audio,
@@ -1058,12 +1431,12 @@ impl AstryxTvApp {
                 prev_id.as_deref(),
                 &tv_ctx,
             );
-            let _ = tx.send(BgMsg::GeminiReplied(res));
+            let _ = tx.send(BgMsg::GeminiReplied { is_web, result });
             ctx.request_repaint();
         });
     }
 
-    fn spawn_ask_gemini(&mut self, ctx: egui::Context, prompt: String) {
+    fn spawn_ask_gemini(&mut self, ctx: egui::Context, prompt: String, is_web: bool) {
         if !self.config.gemini_enabled {
             self.a2ui_feedback = "Gemini AI is disabled in Settings".to_string();
             self.show_toast("Gemini AI is disabled in Settings");
@@ -1075,14 +1448,18 @@ impl AstryxTvApp {
         bridge::stop_speaking();
         let api_key = self.config.gemini_api_key.clone();
         let model = self.config.gemini_model.clone();
-        let prev_id = self.gemini_last_id.clone();
+        let prev_id = if is_web {
+            self.gemini_web_last_id.clone()
+        } else {
+            self.gemini_last_id.clone()
+        };
         let tv_ctx = self.tv_context_summary();
         let with_tts = !self.gemini_text_mode;
         let tx = self.tx.clone();
         self.gemini_busy = true;
         self.a2ui_feedback = format!("✦ Gemini ({model}) thinking...");
         std::thread::spawn(move || {
-            let res = gemini::ask_tv_assistant(
+            let result = gemini::ask_tv_assistant(
                 &api_key,
                 &model,
                 &prompt,
@@ -1090,7 +1467,7 @@ impl AstryxTvApp {
                 &tv_ctx,
                 with_tts,
             );
-            let _ = tx.send(BgMsg::GeminiReplied(res));
+            let _ = tx.send(BgMsg::GeminiReplied { is_web, result });
             ctx.request_repaint();
         });
     }
@@ -1329,16 +1706,24 @@ impl AstryxTvApp {
             }
         }
 
+        let dock = self.dock_items();
         let on_app_tile = matches!(self.focus, FocusTarget::App(_) | FocusTarget::Fav(_));
+        let on_settings_dock = matches!(
+            self.focus,
+            FocusTarget::Dock(pos) if dock.get(pos).map(|&(id, _)| id) == Some(6)
+        );
         let mut select = false;
 
-        if on_app_tile {
+        if left || right || up || down {
+            self.select_down_since = None;
+            self.select_long_triggered = false;
+        } else if on_app_tile || on_settings_dock {
             if select_pressed {
                 if self.select_down_since.is_none() {
                     self.select_down_since = Some(Instant::now());
                     self.select_long_triggered = false;
                 } else if !self.select_long_triggered {
-                    // Android TV remote sends auto-repeat Enter while OK is held -> open App Options immediately!
+                    // Android TV remote sends auto-repeat Enter while OK is held -> open options immediately!
                     self.select_long_triggered = true;
                     menu = true;
                 }
@@ -1354,8 +1739,14 @@ impl AstryxTvApp {
                 }
             }
             if select_released {
-                if !self.select_long_triggered && self.select_down_since.is_some() {
-                    select = true;
+                if !self.select_long_triggered {
+                    if let Some(since) = self.select_down_since {
+                        if since.elapsed() >= Duration::from_millis(380) {
+                            menu = true;
+                        } else {
+                            select = true;
+                        }
+                    }
                 }
                 self.select_down_since = None;
                 self.select_long_triggered = false;
@@ -1370,7 +1761,6 @@ impl AstryxTvApp {
             return;
         }
 
-        let dock = self.dock_items();
         let dock_last = dock.len().saturating_sub(1);
         let has_weather = self.config.show_header && self.config.show_weather;
         let has_favs = !favs.is_empty();
@@ -1407,6 +1797,9 @@ impl AstryxTvApp {
 
         if menu {
             match &self.focus {
+                FocusTarget::Dock(pos) if dock.get(*pos).map(|&(id, _)| id) == Some(6) => {
+                    self.open_modal(ActiveModal::SettingsQuickMenu);
+                }
                 FocusTarget::Fav(i) => {
                     if let Some(a) = favs.get(*i) {
                         self.open_modal(ActiveModal::AppContext(a.package_name.clone()));
@@ -1698,7 +2091,7 @@ impl AstryxTvApp {
         let t = self.start_time.elapsed().as_secs_f32();
         let motion = self.config.live_sky_motion
             && !self.config.lightweight_mode
-            && self.modal == ActiveModal::None;
+            && matches!(self.modal, ActiveModal::None | ActiveModal::Theme);
 
         // Draw single opaque wallpaper pass when loaded (scrim is pre-baked off-thread for 3x faster GPU fill-rate!)
         if let Some((loaded_scene, _, tex)) = &self.wallpaper_tex {
@@ -1708,7 +2101,7 @@ impl AstryxTvApp {
                     // Pitch-black deep space backdrop with live Earth centered
                     painter.rect_filled(rect, 0.0, Color32::from_rgb(2, 4, 10));
                     let globe_side = rect.height() * 0.94;
-                    let drift_x = if motion { (t * 0.07).sin() * 8.0 } else { 0.0 };
+                    let drift_x = if motion { (t * 0.02).sin() * 4.0 } else { 0.0 };
                     let globe_rect = Rect::from_center_size(
                         rect.center() + Vec2::new(drift_x, -6.0),
                         Vec2::splat(globe_side),
@@ -1733,9 +2126,9 @@ impl AstryxTvApp {
                     };
                     // Zero-cost real-time cinematic sky drift via gentle UV pan
                     if motion {
-                        let inset = 0.022;
-                        let dx = (t * 0.065).sin() * inset;
-                        let dy = (t * 0.045).cos() * (inset * 0.6);
+                        let inset = 0.010;
+                        let dx = (t * 0.018).sin() * inset;
+                        let dy = (t * 0.012).cos() * (inset * 0.5);
                         uv = Rect::from_min_max(
                             Pos2::new(
                                 (uv.min.x + inset + dx).clamp(0.0, 0.45),
@@ -1809,7 +2202,7 @@ impl AstryxTvApp {
             for i in 0..72 {
                 let fx = ((i * 73 + 19) % 1000) as f32 / 1000.0;
                 let fy = ((i * 151 + 43) % 1000) as f32 / 1000.0;
-                let tw = ((t * (1.2 + (i % 5) as f32 * 0.35) + i as f32).sin() * 0.5 + 0.5);
+                let tw = (t * (1.2 + (i % 5) as f32 * 0.35) + i as f32).sin() * 0.5 + 0.5;
                 let a = (70.0 + tw * 175.0) as u8;
                 let r = if i % 7 == 0 { 1.8 } else { 1.1 };
                 painter.circle_filled(
@@ -1870,166 +2263,66 @@ impl AstryxTvApp {
             }
         }
 
-        // Real-time GPU atmospheric effects (particles, drifting clouds, stars & shooting stars)
-        match scene {
-            WeatherScene::Rain | WeatherScene::Storm => {
-                let count = if scene == WeatherScene::Storm { 70 } else { 45 };
-                for idx in 0..count {
-                    let seed = idx as f32 * 37.719;
-                    let x = ((seed * 13.3 + t * 55.0) % (rect.width() + 80.0)) - 40.0;
-                    let speed = 340.0 + (idx % 7) as f32 * 45.0;
-                    let y = ((seed * 29.1 + t * speed) % (rect.height() + 60.0)) - 30.0;
-                    let len = 14.0 + (idx % 4) as f32 * 5.0;
-                    painter.line_segment(
-                        [Pos2::new(x, y), Pos2::new(x - len * 0.22, y + len)],
-                        Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(190, 225, 255, 85)),
-                    );
-                }
-                if scene == WeatherScene::Storm {
-                    let flash_phase = (t * 0.35) % 1.0;
-                    if flash_phase > 0.965 {
-                        painter.rect_filled(
-                            rect,
-                            0.0,
-                            Color32::from_rgba_unmultiplied(220, 235, 255, 36),
-                        );
-                    }
-                }
-                ctx.request_repaint();
+        // Real-time 60fps GPU atmospheric weather effects (3-depth parallax rain, glass droplets,
+        // forked lightning, cinema bokeh snow, volumetric clouds/fog, god-rays & spectral stars)
+        let fx_target: Option<(WeatherScene, bool)> = match scene {
+            WeatherScene::ClearDay
+            | WeatherScene::Golden
+            | WeatherScene::ClearNight
+            | WeatherScene::Cloudy
+            | WeatherScene::Fog
+            | WeatherScene::Rain
+            | WeatherScene::Storm
+            | WeatherScene::Snow
+            | WeatherScene::LiveEarth => Some((scene, false)),
+            WeatherScene::LiveUkSat | WeatherScene::CustomLocal if self.config.weather_fx_overlay => {
+                self.weather.as_ref().and_then(|w| match w.scene {
+                    WeatherScene::Rain
+                    | WeatherScene::Storm
+                    | WeatherScene::Snow
+                    | WeatherScene::Fog
+                    | WeatherScene::Cloudy
+                    | WeatherScene::Golden
+                    | WeatherScene::ClearDay
+                    | WeatherScene::ClearNight => Some((w.scene, true)),
+                    _ => None,
+                })
             }
-            WeatherScene::Snow => {
-                for idx in 0..55 {
-                    let seed = idx as f32 * 53.17;
-                    let drift = (t * 0.8 + seed).sin() * 24.0;
-                    let x = ((seed * 17.9 + drift).rem_euclid(rect.width())).max(0.0);
-                    let speed = 42.0 + (idx % 6) as f32 * 14.0;
-                    let y = (seed * 23.3 + t * speed) % rect.height();
-                    let r = 1.6 + (idx % 3) as f32 * 0.9;
-                    painter.circle_filled(
-                        Pos2::new(x, y),
-                        r,
-                        Color32::from_rgba_unmultiplied(240, 248, 255, 130),
-                    );
-                }
-                ctx.request_repaint();
+            _ => None,
+        };
+
+        let mut need_continuous_repaint = motion;
+        if let Some((fx_scene, overlay_only)) = fx_target {
+            let (wind_kmh, humidity) = self
+                .weather
+                .as_ref()
+                .map(|w| (w.wind_kmh as f32, w.humidity as f32))
+                .unwrap_or((16.0, 72.0));
+            let fx_params = WeatherFxParams {
+                scene: fx_scene,
+                t,
+                wind_kmh,
+                humidity,
+                motion,
+                lightweight: self.config.lightweight_mode,
+                overlay_only,
+            };
+            if weather_fx::draw_weather_effects(&painter, rect, &fx_params) {
+                need_continuous_repaint = true;
             }
-            WeatherScene::ClearNight | WeatherScene::LiveEarth => {
-                for idx in 0..56 {
-                    let seed = idx as f32 * 71.13;
-                    let x = (seed * 19.7) % rect.width();
-                    let y = (seed * 11.3) % (rect.height() * if scene == WeatherScene::LiveEarth { 0.92 } else { 0.58 });
-                    let twinkle = 0.4 + 0.6 * ((t * 1.4 + seed).sin() * 0.5 + 0.5);
-                    let a = (twinkle * 175.0) as u8;
-                    painter.circle_filled(
-                        Pos2::new(x, y),
-                        1.1 + (idx % 2) as f32 * 0.7,
-                        Color32::from_rgba_unmultiplied(235, 244, 255, a),
-                    );
-                }
-                // Occasional real-time shooting star every ~11s
-                if motion {
-                    let cycle = t % 11.0;
-                    if cycle < 0.75 {
-                        let p = cycle / 0.75;
-                        let sx = rect.width() * (0.18 + p * 0.34);
-                        let sy = rect.height() * (0.10 + p * 0.22);
-                        let tail = Vec2::new(-54.0 * (1.0 - p * 0.4), -26.0 * (1.0 - p * 0.4));
-                        let a = ((1.0 - p) * 200.0) as u8;
-                        painter.line_segment(
-                            [Pos2::new(sx, sy), Pos2::new(sx, sy) + tail],
-                            Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(230, 245, 255, a)),
-                        );
-                    }
-                    // Full native VSync (60Hz / 120Hz) for buttery shooting stars & sky drift
-                    ctx.request_repaint();
-                } else {
-                    let subsec_ms = Local::now().timestamp_subsec_millis().min(999) as u64;
-                    let wait_ms = (1000 - subsec_ms).max(16);
-                    ctx.request_repaint_after(Duration::from_millis(wait_ms));
-                }
-            }
-            _ => {
-                // Smooth native-VSync cinematic UV sky drift when motion is on; 1Hz sleep when idle
-                if motion {
-                    ctx.request_repaint();
-                } else {
-                    let subsec_ms = Local::now().timestamp_subsec_millis().min(999) as u64;
-                    let wait_ms = (1000 - subsec_ms).max(16);
-                    ctx.request_repaint_after(Duration::from_millis(wait_ms));
-                }
-            }
+        }
+
+        if need_continuous_repaint {
+            ctx.request_repaint();
+        } else {
+            let subsec_ms = Local::now().timestamp_subsec_millis().min(999) as u64;
+            let wait_ms = (1000 - subsec_ms).max(16);
+            ctx.request_repaint_after(Duration::from_millis(wait_ms));
         }
     }
 
-    fn draw_weather_icon(p: &egui::Painter, c: Pos2, condition: &str, scale: f32) {
-        let low = condition.to_lowercase();
-        let sun_c = Color32::from_rgb(251, 191, 36);
-        let cloud_c = Color32::from_rgb(226, 236, 248);
-        let rain_c = Color32::from_rgb(56, 189, 248);
-
-        if low.contains("clear") || low.contains("sun") {
-            p.circle_filled(c, 5.0 * scale, sun_c);
-            for k in 0..8 {
-                let a = k as f32 * std::f32::consts::TAU / 8.0;
-                p.line_segment(
-                    [
-                        c + Vec2::new(a.cos() * 7.0 * scale, a.sin() * 7.0 * scale),
-                        c + Vec2::new(a.cos() * 9.5 * scale, a.sin() * 9.5 * scale),
-                    ],
-                    Stroke::new(1.5_f32 * scale, sun_c),
-                );
-            }
-        } else if low.contains("partly") || low.contains("mainly") {
-            p.circle_filled(c + Vec2::new(-3.2 * scale, -3.0 * scale), 4.0 * scale, sun_c);
-            p.circle_filled(c + Vec2::new(1.5 * scale, 1.5 * scale), 4.5 * scale, cloud_c);
-            p.circle_filled(c + Vec2::new(-2.5 * scale, 2.2 * scale), 3.6 * scale, cloud_c);
-            p.circle_filled(c + Vec2::new(5.2 * scale, 2.5 * scale), 3.2 * scale, cloud_c);
-        } else if low.contains("thunder") || low.contains("storm") {
-            p.circle_filled(c + Vec2::new(-2.0 * scale, -2.5 * scale), 4.2 * scale, cloud_c);
-            p.circle_filled(c + Vec2::new(3.0 * scale, -2.0 * scale), 3.6 * scale, cloud_c);
-            p.add(egui::Shape::line(
-                vec![
-                    c + Vec2::new(0.5 * scale, 0.0),
-                    c + Vec2::new(-2.0 * scale, 4.5 * scale),
-                    c + Vec2::new(1.0 * scale, 4.5 * scale),
-                    c + Vec2::new(-1.0 * scale, 8.8 * scale),
-                ],
-                Stroke::new(1.8_f32 * scale, sun_c),
-            ));
-        } else if low.contains("rain") || low.contains("drizzle") || low.contains("shower") {
-            p.circle_filled(c + Vec2::new(-2.5 * scale, -2.5 * scale), 4.0 * scale, cloud_c);
-            p.circle_filled(c + Vec2::new(2.8 * scale, -2.0 * scale), 3.5 * scale, cloud_c);
-            for dx in [-3.5, 0.0, 3.5] {
-                p.line_segment(
-                    [
-                        c + Vec2::new(dx * scale, 3.0 * scale),
-                        c + Vec2::new((dx - 1.2) * scale, 7.2 * scale),
-                    ],
-                    Stroke::new(1.6_f32 * scale, rain_c),
-                );
-            }
-        } else if low.contains("snow") {
-            for k in 0..3 {
-                let a = k as f32 * std::f32::consts::FRAC_PI_3;
-                let v = Vec2::new(a.cos() * 6.5 * scale, a.sin() * 6.5 * scale);
-                p.line_segment([c - v, c + v], Stroke::new(1.5_f32 * scale, Color32::WHITE));
-            }
-        } else if low.contains("fog") {
-            for dy in [-3.5, 0.0, 3.5] {
-                p.line_segment(
-                    [
-                        c + Vec2::new(-6.5 * scale, dy * scale),
-                        c + Vec2::new(6.5 * scale, dy * scale),
-                    ],
-                    Stroke::new(1.7_f32 * scale, cloud_c),
-                );
-            }
-        } else {
-            // Overcast / Cloudy
-            p.circle_filled(c + Vec2::new(-3.2 * scale, 0.5 * scale), 4.2 * scale, cloud_c);
-            p.circle_filled(c + Vec2::new(1.2 * scale, -1.2 * scale), 5.0 * scale, cloud_c);
-            p.circle_filled(c + Vec2::new(5.2 * scale, 1.0 * scale), 3.6 * scale, cloud_c);
-        }
+    fn draw_weather_icon(p: &egui::Painter, c: Pos2, condition: &str, scale: f32, t: f32) {
+        weather_fx::draw_vector_weather_icon(p, c, condition, scale, t);
     }
 
     fn draw_action_icon(p: &egui::Painter, c: Pos2, id: &str, color: Color32) {
@@ -2183,6 +2476,7 @@ impl AstryxTvApp {
             13 => Color32::from_rgb(56, 189, 248),  // App Updates: Bright Sky
             14 => Color32::from_rgb(52, 211, 153),  // HUD Overlay: Neon Emerald
             15 => Color32::from_rgb(255, 221, 0),   // Buy Me a Coffee: Coffee Gold
+            16 => Color32::from_rgb(56, 189, 248),  // AirPlay & Google Cast: Sky Cyan
             100 | 202 => Color32::from_rgb(251, 146, 60), // Power / Display / GPU: Amber Orange
             101 => Color32::from_rgb(34, 211, 238), // RAM / CPU: Cyan
             102 => Color32::from_rgb(52, 211, 153), // Backup / Storage: Emerald
@@ -2362,34 +2656,26 @@ impl AstryxTvApp {
             201 => Self::draw_dock_icon(p, c, 3, color),
             // Gemini AI sparkle shortcut
             203 => Self::draw_dock_icon(p, c, 7, color),
+            // AirPlay & Google Cast shortcut
+            16 => Self::draw_dock_icon(p, c, 8, color),
             // System Settings shortcut: cog
             _ => Self::draw_dock_icon(p, c, 6, color),
         }
     }
 
     fn dock_items(&self) -> Vec<(usize, &'static str)> {
+        let mut items = vec![(0, "Wi-Fi"), (1, "VPN"), (2, "Search")];
         if self.config.gemini_enabled {
-            vec![
-                (0, "Wi-Fi"),
-                (1, "VPN"),
-                (2, "Search"),
-                (7, "Gemini AI"),
-                (3, "Theme"),
-                (4, "A2UI"),
-                (5, "Refresh"),
-                (6, "Settings"),
-            ]
-        } else {
-            vec![
-                (0, "Wi-Fi"),
-                (1, "VPN"),
-                (2, "Search"),
-                (3, "Theme"),
-                (4, "A2UI"),
-                (5, "Refresh"),
-                (6, "Settings"),
-            ]
+            items.push((7, "Gemini AI"));
         }
+        if self.config.cast_enabled {
+            items.push((8, "AirPlay & Cast"));
+        }
+        items.push((3, "Theme"));
+        items.push((4, "A2UI"));
+        items.push((5, "Refresh"));
+        items.push((6, "Settings"));
+        items
     }
 
     fn trigger_dock_action(&mut self, action_id: usize, ctx: &egui::Context) {
@@ -2407,6 +2693,12 @@ impl AstryxTvApp {
                 if !self.config.gemini_api_key.trim().is_empty() && !self.gemini_busy {
                     self.start_gemini_voice_listen();
                 }
+            }
+            8 => {
+                self.local_ip = bridge::get_local_ip();
+                bridge::refresh_google_cast_discovery();
+                self.spawn_refresh_cast_env(ctx.clone());
+                self.open_modal(ActiveModal::CastHub);
             }
             _ => {}
         }
@@ -2641,7 +2933,7 @@ impl AstryxTvApp {
     }
 
     fn draw_dock_icon(painter: &egui::Painter, center: Pos2, idx: usize, color: Color32) {
-        let s = Stroke::new(1.8, color);
+        let s = Stroke::new(1.8_f32, color);
         match idx {
             0 => {
                 // Wi-Fi arcs
@@ -2678,7 +2970,7 @@ impl AstryxTvApp {
                 painter.circle_stroke(center + Vec2::new(-1.5, -1.5), 5.2, s);
                 painter.line_segment(
                     [center + Vec2::new(2.3, 2.3), center + Vec2::new(6.8, 6.8)],
-                    Stroke::new(2.0, color),
+                    Stroke::new(2.0_f32, color),
                 );
             }
             3 => {
@@ -2794,6 +3086,36 @@ impl AstryxTvApp {
                 }
                 painter.add(egui::Shape::mesh(mesh));
             }
+            8 => {
+                // AirPlay & Google Cast: TV screen with bottom-left cast waves + AirPlay triangle
+                let screen_r = Rect::from_center_size(center + Vec2::new(0.0, -0.5), Vec2::new(14.0, 10.0));
+                painter.add(egui::Shape::line(
+                    vec![
+                        Pos2::new(screen_r.left(), screen_r.top() + 2.5),
+                        screen_r.left_top(),
+                        screen_r.right_top(),
+                        screen_r.right_bottom(),
+                        Pos2::new(screen_r.left() + 6.8, screen_r.bottom()),
+                    ],
+                    s,
+                ));
+                let orig = Pos2::new(screen_r.left() + 0.4, screen_r.bottom() - 0.2);
+                painter.circle_filled(orig, 1.3, color);
+                for r in [3.3_f32, 5.8_f32] {
+                    let mut pts = Vec::new();
+                    for step in 0..=6 {
+                        let ang = -(step as f32 / 6.0) * std::f32::consts::FRAC_PI_2;
+                        pts.push(orig + Vec2::new(ang.cos() * r, ang.sin() * r));
+                    }
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, color)));
+                }
+                let tri = vec![
+                    Pos2::new(center.x + 2.4, screen_r.bottom() - 1.2),
+                    Pos2::new(center.x + 5.2, screen_r.bottom() + 2.6),
+                    Pos2::new(center.x - 0.4, screen_r.bottom() + 2.6),
+                ];
+                painter.add(egui::Shape::convex_polygon(tri, color, Stroke::NONE));
+            }
             _ => {
                 // Clean 8-tooth settings cog
                 painter.circle_stroke(center, 4.2, Stroke::new(2.0_f32, color));
@@ -2859,6 +3181,11 @@ impl AstryxTvApp {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             let items = self.dock_items();
+                            let ap_snap = self.airplay.snapshot();
+                            let is_casting_now = self.cast_playback.active
+                                || ap_snap.audio_active
+                                || ap_snap.video_active
+                                || ap_snap.photo_active;
                             for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
                                 let focused =
                                     self.modal == ActiveModal::None && self.focus == FocusTarget::Dock(pos);
@@ -2910,6 +3237,8 @@ impl AstryxTvApp {
                                     }
                                 } else if action_id == 7 && !focused {
                                     accent
+                                } else if action_id == 8 && is_casting_now {
+                                    Color32::from_rgb(52, 211, 153)
                                 } else if focused {
                                     Color32::WHITE
                                 } else {
@@ -2917,7 +3246,7 @@ impl AstryxTvApp {
                                 };
                                 Self::draw_dock_icon(p, rect.center(), action_id, icon_color);
 
-                                // Live status indicator dots for Wi-Fi (0), VPN (1), and Settings updates (6)
+                                // Live status indicator dots for Wi-Fi (0), VPN (1), Settings updates (6), and Cast (8)
                                 if action_id == 0 {
                                     let dot_c = if self.status.is_connected {
                                         Color32::from_rgb(52, 211, 153)
@@ -2945,6 +3274,19 @@ impl AstryxTvApp {
                                         rect.right_top() + Vec2::new(-4.5, 4.5),
                                         3.8,
                                         Color32::from_rgb(52, 211, 153),
+                                    );
+                                } else if action_id == 8 {
+                                    let dot_c = if is_casting_now {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else if self.config.airplay_enabled || self.cast_env.google_cast_installed {
+                                        Color32::from_rgb(56, 189, 248)
+                                    } else {
+                                        Color32::from_rgb(148, 163, 184)
+                                    };
+                                    p.circle_filled(
+                                        rect.right_bottom() + Vec2::new(-5.0, -5.0),
+                                        3.2,
+                                        dot_c,
                                     );
                                 }
 
@@ -2997,8 +3339,9 @@ impl AstryxTvApp {
                         ui.set_min_width(weather_w - 24.0);
                         ui.horizontal(|ui| {
                             if let Some(w) = &self.weather {
+                                let t_fx = self.start_time.elapsed().as_secs_f32();
                                 let (wr, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                Self::draw_weather_icon(ui.painter(), wr.center(), w.condition, 1.15);
+                                Self::draw_weather_icon(ui.painter(), wr.center(), w.condition, 1.15, t_fx);
                                 ui.label(
                                     RichText::new(self.fmt_temp(w.temp_c))
                                         .font(FontId::proportional(38.0))
@@ -3236,7 +3579,7 @@ impl AstryxTvApp {
                     egui::Frame::NONE
                         .fill(card_fill)
                         .stroke(Stroke::new(
-                            1.0,
+                            1.0_f32,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                         ))
                         .corner_radius(CornerRadius::same(14))
@@ -4202,7 +4545,7 @@ impl AstryxTvApp {
                 egui::Frame::NONE
                     .fill(fill)
                     .stroke(Stroke::new(
-                        1.5,
+                        1.5_f32,
                         Color32::from_rgba_unmultiplied(255, 255, 255, 52),
                     ))
                     .corner_radius(CornerRadius::same(22))
@@ -4282,11 +4625,11 @@ impl AstryxTvApp {
             Color32::from_rgba_unmultiplied(255, 255, 255, 18)
         };
         let stroke = if focused {
-            Stroke::new(2.0, accent)
+            Stroke::new(2.0_f32, accent)
         } else if selected {
-            Stroke::new(1.2, accent)
+            Stroke::new(1.2_f32, accent)
         } else {
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 32))
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 32))
         };
         ui.add(
             egui::Button::new(
@@ -4306,11 +4649,25 @@ impl AstryxTvApp {
     fn render_modals(&mut self, ctx: &egui::Context, visible: &[TvAppInfo]) {
         // Prevent the Enter/OK press (or held auto-repeat from Hold-OK!) that opened a modal
         // from immediately activating item 0 inside the modal until the user lifts their thumb off OK.
-        let select_down = ctx.input(|i| i.key_down(Key::Enter) || i.key_down(Key::Space));
+        let (select_down, select_repeat) = ctx.input(|i| {
+            let down = i.key_down(Key::Enter) || i.key_down(Key::Space);
+            let rep = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::Enter | Key::Space,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    }
+                )
+            });
+            (down, rep)
+        });
+        let mut allow_keys = !self.modal_just_opened && !self.modal_wait_key_release && !select_repeat;
         if self.modal_wait_key_release && !select_down {
             self.modal_wait_key_release = false;
         }
-        let mut allow_keys = !self.modal_just_opened && !self.modal_wait_key_release;
         self.modal_just_opened = false;
 
         // If D-Pad focus is on the top-right "✕ Close" button, handle OK / Down cleanly here
@@ -4787,8 +5144,13 @@ impl AstryxTvApp {
                     self.spawn_load_weather(ctx.clone());
                 }
 
-                self.draw_modal_shell(ctx, "London Weather Forecast", 780.0, 440.0, |this, ui, ctx| {
+                self.draw_modal_shell(ctx, "London Weather Forecast", 780.0, 460.0, |this, ui, ctx| {
                     let accent = this.config.accent();
+                    let t_fx = this.start_time.elapsed().as_secs_f32();
+                    let motion_fx = this.config.live_sky_motion && !this.config.lightweight_mode;
+                    if motion_fx {
+                        ctx.request_repaint();
+                    }
                     ui.horizontal(|ui| {
                         let unit_label = if this.use_fahrenheit {
                             "Switch to °C"
@@ -4805,37 +5167,92 @@ impl AstryxTvApp {
                     ui.add_space(10.0);
 
                     if let Some(w) = this.weather.clone() {
-                        // Current summary row with vector weather icon
-                        ui.horizontal(|ui| {
-                            let (wr, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
-                            Self::draw_weather_icon(ui.painter(), wr.center(), w.condition, 1.5);
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(this.fmt_temp(w.temp_c))
-                                    .font(FontId::proportional(38.0))
-                                    .strong()
-                                    .color(Color32::WHITE),
+                        // Rounded Glass 3D Weather Stage Card with live weather_fx backdrop, 56x56 3D icon & wind compass
+                        let (stage_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 82.0),
+                            Sense::hover(),
+                        );
+                        {
+                            let sp = ui.painter().with_clip_rect(stage_rect);
+                            sp.rect_filled(
+                                stage_rect,
+                                CornerRadius::same(14),
+                                Color32::from_rgba_unmultiplied(12, 20, 38, 178),
                             );
-                            ui.add_space(12.0);
-                            ui.vertical(|ui| {
+                            let fx_params = WeatherFxParams {
+                                scene: w.scene,
+                                t: t_fx,
+                                wind_kmh: w.wind_kmh as f32,
+                                humidity: w.humidity as f32,
+                                motion: motion_fx,
+                                lightweight: true,
+                                overlay_only: false,
+                            };
+                            weather_fx::draw_weather_effects(&sp, stage_rect, &fx_params);
+                            sp.rect_stroke(
+                                stage_rect,
+                                CornerRadius::same(14),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 44)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let inner_rect = stage_rect.shrink2(Vec2::new(14.0, 10.0));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                            ui.horizontal(|ui| {
+                                let (wr, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+                                Self::draw_weather_icon(ui.painter(), wr.center(), w.condition, 2.1, t_fx);
+                                ui.add_space(6.0);
                                 ui.label(
-                                    RichText::new(format!("{}  •  Feels like {}", w.condition, this.fmt_temp(w.feels_like_c)))
-                                        .font(FontId::proportional(15.0))
+                                    RichText::new(this.fmt_temp(w.temp_c))
+                                        .font(FontId::proportional(38.0))
                                         .strong()
                                         .color(Color32::WHITE),
                                 );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Humidity {}%  •  Wind {} km/h  •  Rain {}%  •  Sunrise {}  •  Sunset {}",
-                                        w.humidity, w.wind_kmh, w.precip_prob, w.sunrise, w.sunset
-                                    ))
-                                    .font(FontId::proportional(12.5))
-                                    .color(Color32::from_rgb(200, 214, 236)),
-                                );
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}  •  Feels like {}", w.condition, this.fmt_temp(w.feels_like_c)))
+                                            .font(FontId::proportional(15.0))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Humidity {}%  •  Wind {} km/h  •  Rain {}%  •  Sunrise {}  •  Sunset {}",
+                                            w.humidity, w.wind_kmh, w.precip_prob, w.sunrise, w.sunset
+                                        ))
+                                        .font(FontId::proportional(12.5))
+                                        .color(Color32::from_rgb(200, 214, 236)),
+                                    );
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                    // Crisp vector wind-compass dial + speed badge
+                                    let (cr, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                                    let cp = ui.painter();
+                                    let cc = cr.center();
+                                    let rad = 18.0_f32;
+                                    cp.circle_filled(cc, rad, Color32::from_rgba_unmultiplied(8, 14, 28, 125));
+                                    cp.circle_stroke(cc, rad, Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(185, 215, 255, 85)));
+                                    let ang = 0.65 + if motion_fx { (t_fx * 0.9).sin() * 0.14 } else { 0.0 };
+                                    let tip = cc + Vec2::new(ang.cos() * 11.5, ang.sin() * 11.5);
+                                    let tail = cc - Vec2::new(ang.cos() * 8.5, ang.sin() * 8.5);
+                                    let perp = Vec2::new(-ang.sin(), ang.cos());
+                                    cp.add(egui::Shape::convex_polygon(
+                                        vec![
+                                            tip,
+                                            cc + perp * 3.2,
+                                            tail,
+                                            cc - perp * 3.2,
+                                        ],
+                                        accent,
+                                        Stroke::NONE,
+                                    ));
+                                    cp.circle_filled(cc, 2.2, Color32::WHITE);
+                                });
                             });
                         });
 
-                        ui.add_space(12.0);
+                        ui.add_space(14.0);
                         ui.label(
                             RichText::new("NEXT 8 HOURS")
                                 .font(FontId::proportional(11.5))
@@ -4872,7 +5289,7 @@ impl AstryxTvApp {
                             }
                         });
 
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
                         ui.label(
                             RichText::new("5-DAY FORECAST")
                                 .font(FontId::proportional(11.5))
@@ -4894,8 +5311,8 @@ impl AstryxTvApp {
                                                     .strong()
                                                     .color(Color32::WHITE),
                                             );
-                                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
-                                            Self::draw_weather_icon(ui.painter(), dr.center(), d.condition, 0.95);
+                                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                            Self::draw_weather_icon(ui.painter(), dr.center(), d.condition, 1.05, t_fx);
                                             ui.label(
                                                 RichText::new(d.condition)
                                                     .font(FontId::proportional(11.0))
@@ -5520,6 +5937,14 @@ impl AstryxTvApp {
                             icon_id: 14,
                             kind: 2,
                         },
+                        SettingRow {
+                            label: "Realistic Weather FX Overlay",
+                            desc: "Layer live city rain, storm lightning, snow, or mist over satellite & custom wallpapers.",
+                            val: if self.config.weather_fx_overlay { "ON" } else { "OFF" }.to_string(),
+                            is_on: self.config.weather_fx_overlay,
+                            icon_id: 4,
+                            kind: 0,
+                        },
                     ],
                     // Tab 2: Gemini AI (6 items)
                     2 => vec![
@@ -5654,6 +6079,34 @@ impl AstryxTvApp {
                             val: "BT · Sleep".to_string(),
                             is_on: false,
                             icon_id: 100,
+                            kind: 2,
+                        },
+                        SettingRow {
+                            label: "AirPlay & Google Cast",
+                            desc: "Manage built-in AirPlay Audio/Video/Photo receiver, Google Cast status, and Web Cast.",
+                            val: {
+                                let ap = self.airplay.snapshot();
+                                if self.cast_playback.active
+                                    || ap.audio_active
+                                    || ap.video_active
+                                    || ap.photo_active
+                                {
+                                    "Casting".to_string()
+                                } else if self.config.airplay_enabled
+                                    && self.cast_env.google_cast_installed
+                                {
+                                    "AirPlay + Cast".to_string()
+                                } else if self.cast_env.google_cast_installed {
+                                    "Cast Ready".to_string()
+                                } else if self.config.airplay_enabled {
+                                    "AirPlay ON".to_string()
+                                } else {
+                                    "OFF".to_string()
+                                }
+                            },
+                            is_on: self.config.airplay_enabled
+                                || self.cast_env.google_cast_installed,
+                            icon_id: 16,
                             kind: 2,
                         },
                         SettingRow {
@@ -6979,12 +7432,22 @@ impl AstryxTvApp {
                             self.save_config();
                         }
                         (1, 5) => self.open_modal(ActiveModal::Overlay),
+                        (1, 6) => {
+                            self.config.weather_fx_overlay = !self.config.weather_fx_overlay;
+                            self.save_config();
+                            self.show_toast(if self.config.weather_fx_overlay {
+                                "Realistic Weather FX Overlay ON"
+                            } else {
+                                "Realistic Weather FX Overlay OFF"
+                            });
+                        }
                         // Tab 2: Gemini AI
                         (2, 0) => {
                             self.config.gemini_enabled = !self.config.gemini_enabled;
                             if !self.config.gemini_enabled {
                                 self.gemini_reply.clear();
                                 self.gemini_last_id = None;
+                                self.gemini_web_last_id = None;
                             }
                             self.save_config();
                             self.show_toast(if self.config.gemini_enabled {
@@ -6997,6 +7460,7 @@ impl AstryxTvApp {
                             self.config.gemini_model =
                                 gemini::next_model(&self.config.gemini_model).to_string();
                             self.gemini_last_id = None;
+                            self.gemini_web_last_id = None;
                             self.save_config();
                             self.show_toast(format!("Gemini Model: {}", self.config.gemini_model));
                         }
@@ -7013,7 +7477,7 @@ impl AstryxTvApp {
                             self.gemini_prompt = p.clone();
                             self.gemini_text_mode = false;
                             self.open_modal(ActiveModal::Gemini);
-                            self.spawn_ask_gemini(ctx.clone(), p);
+                            self.spawn_ask_gemini(ctx.clone(), p, false);
                         }
                         (2, 5) => {
                             self.a2ui.clear_custom();
@@ -7064,10 +7528,16 @@ impl AstryxTvApp {
                         (4, 2) => self.open_modal(ActiveModal::PowerMenu),
                         (4, 3) => {
                             self.local_ip = bridge::get_local_ip();
+                            bridge::refresh_google_cast_discovery();
+                            self.spawn_refresh_cast_env(ctx.clone());
+                            self.open_modal(ActiveModal::CastHub);
+                        }
+                        (4, 4) => {
+                            self.local_ip = bridge::get_local_ip();
                             self.open_modal(ActiveModal::PhoneCompanion);
                         }
-                        (4, 4) => self.open_modal(ActiveModal::Backup),
-                        (4, 5) => {
+                        (4, 5) => self.open_modal(ActiveModal::Backup),
+                        (4, 6) => {
                             self.open_modal(ActiveModal::Updater);
                             if matches!(
                                 self.updater_state,
@@ -7076,7 +7546,7 @@ impl AstryxTvApp {
                                 self.spawn_check_update(ctx.clone(), false);
                             }
                         }
-                        (4, 6) => self.open_modal(ActiveModal::Donate),
+                        (4, 7) => self.open_modal(ActiveModal::Donate),
                         _ => {}
                     }
                 }
@@ -7338,7 +7808,7 @@ impl AstryxTvApp {
                 };
 
                 let has_key = !self.config.gemini_api_key.trim().is_empty();
-                let companion_url = format!("http://{}:{WEB_COMPANION_PORT}", self.local_ip);
+                let companion_url = self.companion_url("");
 
                 self.draw_modal_shell(
                     ctx,
@@ -7476,6 +7946,7 @@ impl AstryxTvApp {
                             if !self.config.gemini_enabled {
                                 self.gemini_reply.clear();
                                 self.gemini_last_id = None;
+                                self.gemini_web_last_id = None;
                             }
                             self.save_config();
                             self.show_toast(if self.config.gemini_enabled {
@@ -7488,6 +7959,7 @@ impl AstryxTvApp {
                             self.config.gemini_model =
                                 gemini::next_model(&self.config.gemini_model).to_string();
                             self.gemini_last_id = None;
+                            self.gemini_web_last_id = None;
                             self.save_config();
                             self.show_toast(format!("Gemini Model: {}", self.config.gemini_model));
                         }
@@ -7500,7 +7972,7 @@ impl AstryxTvApp {
                             if !p.is_empty() {
                                 self.gemini_text_mode = false;
                                 self.open_modal(ActiveModal::Gemini);
-                                self.spawn_ask_gemini(ctx.clone(), p);
+                                self.spawn_ask_gemini(ctx.clone(), p, false);
                             }
                         }
                         4 => {
@@ -7508,14 +7980,14 @@ impl AstryxTvApp {
                             self.gemini_prompt = p.clone();
                             self.gemini_text_mode = false;
                             self.open_modal(ActiveModal::Gemini);
-                            self.spawn_ask_gemini(ctx.clone(), p);
+                            self.spawn_ask_gemini(ctx.clone(), p, false);
                         }
                         5 => {
                             let p = "Give me a warm, concise evening TV briefing based on my current time, city, and weather.".to_string();
                             self.gemini_prompt = p.clone();
                             self.gemini_text_mode = false;
                             self.open_modal(ActiveModal::Gemini);
-                            self.spawn_ask_gemini(ctx.clone(), p);
+                            self.spawn_ask_gemini(ctx.clone(), p, false);
                         }
                         _ => {
                             self.a2ui.clear_custom();
@@ -7546,7 +8018,7 @@ impl AstryxTvApp {
                         0 => {
                             let p = self.gemini_prompt.trim().to_string();
                             if !p.is_empty() {
-                                self.spawn_ask_gemini(ctx.clone(), p);
+                                self.spawn_ask_gemini(ctx.clone(), p, false);
                             }
                         }
                         1 => {
@@ -7590,7 +8062,7 @@ impl AstryxTvApp {
                 let model_lbl = format!("Model: {}", self.config.gemini_model);
                 let gemini_on = self.config.gemini_enabled;
                 let has_key = !self.config.gemini_api_key.trim().is_empty();
-                let companion_url = format!("http://{}:{WEB_COMPANION_PORT}", self.local_ip);
+                let companion_url = self.companion_url("");
 
                 self.draw_modal_shell(
                     ctx,
@@ -7717,7 +8189,7 @@ impl AstryxTvApp {
                 if ask_clicked {
                     let p = self.gemini_prompt.trim().to_string();
                     if !p.is_empty() {
-                        self.spawn_ask_gemini(ctx.clone(), p);
+                        self.spawn_ask_gemini(ctx.clone(), p, false);
                     }
                 }
                 if a2ui_clicked {
@@ -7733,6 +8205,7 @@ impl AstryxTvApp {
                     self.config.gemini_model =
                         gemini::next_model(&self.config.gemini_model).to_string();
                     self.gemini_last_id = None;
+                    self.gemini_web_last_id = None;
                     self.save_config();
                     self.a2ui_feedback =
                         format!("Switched Gemini model to {}", self.config.gemini_model);
@@ -9285,14 +9758,701 @@ impl AstryxTvApp {
                 }
             }
 
-            ActiveModal::PhoneCompanion => {
-                let url = format!("http://{}:{WEB_COMPANION_PORT}", self.local_ip);
+            ActiveModal::SettingsQuickMenu => {
+                let mut action: Option<usize> = None;
                 if allow_keys {
                     ctx.input(|i| {
-                        if i.key_pressed(Key::ArrowUp) {
+                        let ok_fresh = i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: Key::Enter | Key::Space,
+                                    pressed: true,
+                                    repeat: false,
+                                    ..
+                                }
+                            )
+                        });
+                        if i.key_pressed(Key::ArrowDown) {
+                            self.modal_focus = (self.modal_focus + 1).min(2);
+                        } else if i.key_pressed(Key::ArrowUp) {
+                            if self.modal_focus == 0 {
+                                self.modal_close_focused = true;
+                            } else {
+                                self.modal_focus -= 1;
+                            }
+                        } else if ok_fresh {
+                            action = Some(self.modal_focus);
+                        }
+                    });
+                }
+
+                self.draw_modal_shell(
+                    ctx,
+                    "Settings Options",
+                    500.0,
+                    270.0,
+                    |this, ui, _ctx| {
+                        let accent = this.config.accent();
+                        let rows = [
+                            (
+                                "Open Android TV Settings",
+                                "Open your TV's native system settings",
+                                999,
+                            ),
+                            (
+                                "Astryx Launcher Settings",
+                                "Layout, themes, weather, apps & updates",
+                                0,
+                            ),
+                            (
+                                "Cancel",
+                                "Return to Home screen",
+                                100,
+                            ),
+                        ];
+                        for (idx, (title, sub, ic)) in rows.iter().enumerate() {
+                            let focused = !this.modal_close_focused && this.modal_focus == idx;
+                            let resp = egui::Frame::NONE
+                                .fill(if focused {
+                                    Color32::from_rgba_unmultiplied(
+                                        accent.r(),
+                                        accent.g(),
+                                        accent.b(),
+                                        56,
+                                    )
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 11)
+                                })
+                                .stroke(if focused {
+                                    Stroke::new(2.0_f32, accent)
+                                } else {
+                                    Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                                    )
+                                })
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(14, 9))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let (ir, _) =
+                                            ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                                        let sc = Self::setting_icon_color(*ic);
+                                        ui.painter().circle_filled(
+                                            ir.center(),
+                                            12.5,
+                                            if focused {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 32)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                                            },
+                                        );
+                                        if idx == 2 {
+                                            let xs = Stroke::new(1.8_f32, Color32::from_rgb(176, 194, 220));
+                                            ui.painter().line_segment(
+                                                [
+                                                    ir.center() + Vec2::new(-4.0, -4.0),
+                                                    ir.center() + Vec2::new(4.0, 4.0),
+                                                ],
+                                                xs,
+                                            );
+                                            ui.painter().line_segment(
+                                                [
+                                                    ir.center() + Vec2::new(4.0, -4.0),
+                                                    ir.center() + Vec2::new(-4.0, 4.0),
+                                                ],
+                                                xs,
+                                            );
+                                        } else {
+                                            Self::draw_setting_icon(
+                                                ui.painter(),
+                                                ir.center(),
+                                                *ic,
+                                                sc,
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(*title)
+                                                    .font(FontId::proportional(14.0))
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.label(
+                                                RichText::new(*sub)
+                                                    .font(FontId::proportional(11.0))
+                                                    .color(Color32::from_rgb(176, 194, 220)),
+                                            );
+                                        });
+                                    });
+                                })
+                                .response;
+                            if resp.clicked() {
+                                action = Some(idx);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    },
+                );
+
+                if let Some(a) = action {
+                    match a {
+                        0 => {
+                            self.modal = ActiveModal::None;
+                            self.modal_stack.clear();
+                            bridge::open_system_settings("main");
+                        }
+                        1 => {
+                            self.modal = ActiveModal::None;
+                            self.modal_stack.clear();
+                            self.open_modal(ActiveModal::Settings);
+                        }
+                        _ => {
+                            self.close_modal_step();
+                        }
+                    }
+                }
+            }
+
+            ActiveModal::CastHub => {
+                const ROW_COUNT: usize = 6;
+                let mut action: Option<usize> = None;
+                if allow_keys {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::ArrowDown) {
+                            self.modal_focus = (self.modal_focus + 1).min(ROW_COUNT - 1);
+                            self.modal_focus_changed = true;
+                        } else if i.key_pressed(Key::ArrowUp) {
+                            if self.modal_focus == 0 {
+                                self.modal_close_focused = true;
+                            } else {
+                                self.modal_focus -= 1;
+                                self.modal_focus_changed = true;
+                            }
+                        } else if i.key_pressed(Key::Enter)
+                            || i.key_pressed(Key::Space)
+                            || i.key_pressed(Key::ArrowRight)
+                            || i.key_pressed(Key::ArrowLeft)
+                        {
+                            action = Some(self.modal_focus);
+                        }
+                    });
+                }
+
+                let ap_snap = self.airplay.snapshot();
+                let is_casting_now = self.cast_playback.active
+                    || ap_snap.audio_active
+                    || ap_snap.video_active
+                    || ap_snap.photo_active;
+                let cast_url = self.companion_url("#cast");
+                let third_party_first = self.cast_env.third_party_cast_apps.first().cloned();
+                let cast_env = self.cast_env.clone();
+                let cast_pb = self.cast_playback.clone();
+
+                self.draw_modal_shell(
+                    ctx,
+                    "AirPlay & Google Cast  ·  Wireless Receiver Hub",
+                    820.0,
+                    446.0,
+                    |this, ui, _ctx| {
+                        let accent = this.config.accent();
+                        ui.add_space(4.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+
+                            // Left Column: 6 Interactive Glass Controls
+                            ui.vertical(|ui| {
+                                ui.set_width(430.0);
+                                let row3_title = if let Some(app) = &third_party_first {
+                                    format!("Launch {}", app.label)
+                                } else {
+                                    "Android TV Cast Settings".to_string()
+                                };
+                                let row3_sub = if third_party_first.is_some() {
+                                    "Open installed AirPlay/Mirroring receiver app"
+                                } else {
+                                    "Open system Cast & Google Cast receiver settings"
+                                };
+                                let row3_val = if third_party_first.is_some() {
+                                    "Open ›"
+                                } else {
+                                    "Settings ›"
+                                };
+
+                                let row4_title = if is_casting_now {
+                                    "Stop Active Cast"
+                                } else {
+                                    "Rescan LAN Cast Devices"
+                                };
+                                let row4_sub = if is_casting_now {
+                                    "End current AirPlay / Web Cast media session"
+                                } else {
+                                    "Discover Google Cast receivers on your Wi-Fi"
+                                };
+                                let row4_val = if is_casting_now { "Stop" } else { "Scan" };
+
+                                let rows: [(String, String, String, usize); ROW_COUNT] = [
+                                    (
+                                        "AirPlay Receiver".to_string(),
+                                        format!(
+                                            "Classic AirPlay 1 Audio (:{AIRPLAY_AUDIO_PORT}) · iPhone/iPad/Mac Music & Audio"
+                                        ),
+                                        if this.config.airplay_enabled {
+                                            format!("ON · :{AIRPLAY_AUDIO_PORT}")
+                                        } else {
+                                            "OFF".to_string()
+                                        },
+                                        16,
+                                    ),
+                                    (
+                                        "AirPlay Device Name".to_string(),
+                                        "Press OK to cycle the name shown on iPhone / iPad / Mac".to_string(),
+                                        this.config.airplay_name.clone(),
+                                        100,
+                                    ),
+                                    (
+                                        "Google Cast Built-In".to_string(),
+                                        if cast_env.google_cast_installed {
+                                            format!(
+                                                "{} · v{}",
+                                                cast_env.google_cast_status,
+                                                if cast_env.google_cast_version.is_empty() {
+                                                    "system"
+                                                } else {
+                                                    &cast_env.google_cast_version
+                                                }
+                                            )
+                                        } else {
+                                            "System Chromecast receiver not detected".to_string()
+                                        },
+                                        if cast_env.google_cast_installed {
+                                            format!("Ready · {}", cast_env.google_cast_friendly_name)
+                                        } else {
+                                            "Not Installed".to_string()
+                                        },
+                                        202,
+                                    ),
+                                    (row3_title, row3_sub.to_string(), row3_val.to_string(), 201),
+                                    (row4_title.to_string(), row4_sub.to_string(), row4_val.to_string(), 7),
+                                    (
+                                        "Top-Bar Cast Icon".to_string(),
+                                        "Show the AirPlay & Cast shortcut in the home top bar".to_string(),
+                                        if this.config.cast_enabled {
+                                            "ON".to_string()
+                                        } else {
+                                            "OFF".to_string()
+                                        },
+                                        0,
+                                    ),
+                                ];
+
+                                for (idx, (title, sub, val, ic)) in rows.iter().enumerate() {
+                                    let focused = this.modal_focus == idx;
+                                    let resp = egui::Frame::NONE
+                                        .fill(if focused {
+                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 48)
+                                        } else {
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 10)
+                                        })
+                                        .stroke(if focused {
+                                            Stroke::new(1.8_f32, accent)
+                                        } else {
+                                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+                                        })
+                                        .corner_radius(CornerRadius::same(11))
+                                        .inner_margin(egui::Margin::symmetric(12, 7))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                                                let sc = Self::setting_icon_color(*ic);
+                                                ui.painter().circle_filled(
+                                                    ir.center(),
+                                                    11.5,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255,
+                                                        255,
+                                                        255,
+                                                        if focused { 32 } else { 16 },
+                                                    ),
+                                                );
+                                                Self::draw_setting_icon(ui.painter(), ir.center(), *ic, sc);
+                                                ui.add_space(6.0);
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        RichText::new(title)
+                                                            .font(FontId::proportional(13.0))
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(sub)
+                                                            .font(FontId::proportional(10.0))
+                                                            .color(Color32::from_rgb(172, 188, 214)),
+                                                    );
+                                                });
+                                                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                    egui::Frame::NONE
+                                                        .fill(Color32::from_rgba_unmultiplied(
+                                                            accent.r(),
+                                                            accent.g(),
+                                                            accent.b(),
+                                                            if focused { 95 } else { 38 },
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(egui::Margin::symmetric(8, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.label(
+                                                                RichText::new(val)
+                                                                    .font(FontId::proportional(10.5))
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            );
+                                                        });
+                                                });
+                                            });
+                                        })
+                                        .response;
+                                    if resp.clicked() {
+                                        this.modal_focus = idx;
+                                        action = Some(idx);
+                                    }
+                                    ui.add_space(5.0);
+                                }
+                            });
+
+                            // Right Column: Live Receiver Cards & Instant Web Cast QR
+                            ui.vertical(|ui| {
+                                ui.set_width(334.0);
+
+                                // 1. AirPlay Receiver Live Card
+                                let ap_badge_txt = if ap_snap.audio_active || ap_snap.video_active || ap_snap.photo_active {
+                                    "PLAYING"
+                                } else if this.config.airplay_enabled && ap_snap.running {
+                                    "LISTENING"
+                                } else {
+                                    "OFF"
+                                };
+                                let ap_badge_c = if ap_snap.audio_active || ap_snap.video_active || ap_snap.photo_active {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else if this.config.airplay_enabled {
+                                    Color32::from_rgb(56, 189, 248)
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                };
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 11))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(314.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("AirPlay Receiver")
+                                                    .font(FontId::proportional(13.0))
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                egui::Frame::NONE
+                                                    .fill(Color32::from_rgba_unmultiplied(ap_badge_c.r(), ap_badge_c.g(), ap_badge_c.b(), 40))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(ap_badge_txt)
+                                                                .font(FontId::proportional(9.5))
+                                                                .strong()
+                                                                .color(ap_badge_c),
+                                                        );
+                                                    });
+                                            });
+                                        });
+                                        ui.add_space(3.0);
+                                        let ap_detail = if !ap_snap.now_playing_title.is_empty() {
+                                            if ap_snap.now_playing_artist.is_empty() {
+                                                format!("Now: {}", ap_snap.now_playing_title)
+                                            } else {
+                                                format!("Now: {} · {}", ap_snap.now_playing_title, ap_snap.now_playing_artist)
+                                            }
+                                        } else if cast_pb.active {
+                                            format!("{}: {}", cast_pb.source, cast_pb.title)
+                                        } else if this.config.airplay_enabled {
+                                            format!(
+                                                "\"{}\" · AirPlay Audio :{} · Web Cast :{}\n{} (iOS Screen Mirroring requires a FairPlay app like AirScreen)",
+                                                this.config.airplay_name,
+                                                AIRPLAY_AUDIO_PORT,
+                                                WEB_COMPANION_PORT,
+                                                if ap_snap.last_event.is_empty() {
+                                                    "Ready for Apple AirPlay Audio"
+                                                } else {
+                                                    &ap_snap.last_event
+                                                }
+                                            )
+                                        } else {
+                                            "Receiver disabled — press OK on row 1 to enable".to_string()
+                                        };
+                                        ui.label(
+                                            RichText::new(ap_detail)
+                                                .font(FontId::proportional(10.5))
+                                                .color(Color32::from_rgb(186, 202, 226)),
+                                        );
+                                    });
+
+                                ui.add_space(8.0);
+
+                                // 2. Google Cast LAN Discovery Card
+                                let gc_badge_txt = if cast_pb.active && cast_pb.source == "Astryx Cast" {
+                                    "CASTING"
+                                } else if cast_env.google_cast_installed {
+                                    "READY"
+                                } else {
+                                    "UNAVAILABLE"
+                                };
+                                let gc_badge_c = if cast_env.google_cast_installed {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                };
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 11))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(314.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Google Cast LAN")
+                                                    .font(FontId::proportional(13.0))
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            );
+                                            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                                egui::Frame::NONE
+                                                    .fill(Color32::from_rgba_unmultiplied(gc_badge_c.r(), gc_badge_c.g(), gc_badge_c.b(), 40))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                                    .show(ui, |ui| {
+                                                        ui.label(
+                                                            RichText::new(gc_badge_txt)
+                                                                .font(FontId::proportional(9.5))
+                                                                .strong()
+                                                                .color(gc_badge_c),
+                                                        );
+                                                    });
+                                            });
+                                        });
+                                        ui.add_space(3.0);
+                                        if cast_env.discovered_cast_devices.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "TV Name: {} · Scanning _googlecast._tcp...",
+                                                    cast_env.google_cast_friendly_name
+                                                ))
+                                                .font(FontId::proportional(10.5))
+                                                .color(Color32::from_rgb(176, 194, 220)),
+                                            );
+                                        } else {
+                                            for dev in cast_env.discovered_cast_devices.iter().take(3) {
+                                                let tag = if dev.is_this_tv { "THIS TV · " } else { "" };
+                                                let st = if dev.status.is_empty() { "Ready" } else { &dev.status };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "• {}{} ({}) — {}",
+                                                        tag, dev.name, dev.ip, st
+                                                    ))
+                                                    .font(FontId::proportional(10.2))
+                                                    .color(if dev.is_this_tv {
+                                                        Color32::from_rgb(125, 211, 252)
+                                                    } else {
+                                                        Color32::from_rgb(186, 202, 226)
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    });
+
+                                ui.add_space(8.0);
+
+                                // 3. Instant Web Cast QR Card
+                                egui::Frame::NONE
+                                    .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 11))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(314.0);
+                                        ui.horizontal(|ui| {
+                                            egui::Frame::NONE
+                                                .fill(Color32::WHITE)
+                                                .stroke(Stroke::new(1.5_f32, accent))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(egui::Margin::same(6))
+                                                .show(ui, |ui| {
+                                                    let qr_px = 92.0;
+                                                    let (qr_rect, _) = ui.allocate_exact_size(Vec2::splat(qr_px), Sense::hover());
+                                                    let p = ui.painter();
+                                                    if let Ok(code) = qrcode::QrCode::new(cast_url.as_bytes()) {
+                                                        let width = code.width();
+                                                        let cell = qr_px / width as f32;
+                                                        for y in 0..width {
+                                                            for x in 0..width {
+                                                                if code[(x, y)] == qrcode::Color::Dark {
+                                                                    let min = Pos2::new(
+                                                                        qr_rect.left() + x as f32 * cell,
+                                                                        qr_rect.top() + y as f32 * cell,
+                                                                    );
+                                                                    p.rect_filled(
+                                                                        Rect::from_min_max(
+                                                                            min,
+                                                                            Pos2::new(min.x + cell + 0.3, min.y + cell + 0.3),
+                                                                        ),
+                                                                        0.0,
+                                                                        Color32::from_rgb(14, 18, 28),
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                            ui.add_space(8.0);
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new("Instant Web Cast")
+                                                        .font(FontId::proportional(12.5))
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                                ui.add_space(3.0);
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Scan from iPhone or Android to push video URLs, HLS streams, or 4K photos straight to this TV.",
+                                                    )
+                                                    .font(FontId::proportional(10.0))
+                                                    .color(Color32::from_rgb(180, 198, 224)),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(&cast_url)
+                                                        .font(FontId::proportional(10.0))
+                                                        .strong()
+                                                        .color(accent),
+                                                );
+                                            });
+                                        });
+                                    });
+                            });
+                        });
+                    },
+                );
+
+                if let Some(a) = action {
+                    match a {
+                        0 => {
+                            self.config.airplay_enabled = !self.config.airplay_enabled;
+                            if self.config.airplay_enabled {
+                                self.airplay.start(
+                                    &self.config.airplay_name,
+                                    bridge::get_cache_dir(),
+                                    ctx.clone(),
+                                    self.config.airplay_video_enabled,
+                                    self.local_ip.clone(),
+                                );
+                                self.show_toast(format!(
+                                    "AirPlay ON ({})",
+                                    self.config.airplay_name
+                                ));
+                            } else {
+                                self.airplay.stop();
+                                self.show_toast("AirPlay Receiver OFF");
+                            }
+                            self.save_config();
+                        }
+                        1 => {
+                            let cur = AIRPLAY_NAME_PRESETS
+                                .iter()
+                                .position(|&n| n == self.config.airplay_name);
+                            let next = match cur {
+                                Some(i) => AIRPLAY_NAME_PRESETS[(i + 1) % AIRPLAY_NAME_PRESETS.len()],
+                                None => AIRPLAY_NAME_PRESETS[0],
+                            };
+                            self.config.airplay_name = next.to_string();
+                            if self.config.airplay_enabled {
+                                self.airplay.start(
+                                    &self.config.airplay_name,
+                                    bridge::get_cache_dir(),
+                                    ctx.clone(),
+                                    self.config.airplay_video_enabled,
+                                    self.local_ip.clone(),
+                                );
+                            }
+                            self.save_config();
+                            self.show_toast(format!("AirPlay Name: {}", self.config.airplay_name));
+                        }
+                        2 => {
+                            let res = bridge::open_google_cast();
+                            match res.as_str() {
+                                "LAUNCHED" => self.show_toast("Opened Google Cast"),
+                                "OPENED_SETTINGS" => self.show_toast("Opened Google Cast settings"),
+                                _ => self.show_toast("Google Cast not installed on this device"),
+                            }
+                        }
+                        3 => {
+                            if let Some(app) = self.cast_env.third_party_cast_apps.first().cloned() {
+                                if !bridge::launch_app(&app.package_name) {
+                                    let _ = bridge::open_cast_settings();
+                                }
+                            } else {
+                                let _ = bridge::open_cast_settings();
+                            }
+                        }
+                        4 => {
+                            if is_casting_now {
+                                bridge::cast_stop();
+                                bridge::airplay_audio_stop();
+                                self.spawn_refresh_cast_env(ctx.clone());
+                                self.show_toast("Stopped active Cast session");
+                            } else {
+                                bridge::refresh_google_cast_discovery();
+                                self.spawn_refresh_cast_env(ctx.clone());
+                                self.show_toast("Scanning LAN for Google Cast devices...");
+                            }
+                        }
+                        5 => {
+                            self.config.cast_enabled = !self.config.cast_enabled;
+                            self.save_config();
+                            self.show_toast(if self.config.cast_enabled {
+                                "Top-bar Cast icon ON"
+                            } else {
+                                "Top-bar Cast icon OFF"
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            ActiveModal::PhoneCompanion => {
+                let is_on = self.config.web_companion_enabled && self.web_companion.is_running();
+                let url = self.companion_url("");
+                let tok = self.web_companion.token();
+                let mut action: Option<u8> = None;
+                if allow_keys {
+                    ctx.input(|i| {
+                        if i.key_pressed(Key::ArrowLeft) {
+                            self.modal_focus = self.modal_focus.saturating_sub(1);
+                            self.modal_focus_changed = true;
+                        } else if i.key_pressed(Key::ArrowRight) {
+                            self.modal_focus = (self.modal_focus + 1).min(1);
+                            self.modal_focus_changed = true;
+                        } else if i.key_pressed(Key::ArrowUp) {
                             self.modal_close_focused = true;
                         } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                            self.close_modal_step();
+                            action = Some(self.modal_focus as u8);
                         }
                     });
                 }
@@ -9300,43 +10460,57 @@ impl AstryxTvApp {
                 self.draw_modal_shell(
                     ctx,
                     "Phone Wi-Fi Companion  ·  Scan with Phone",
-                    640.0,
-                    365.0,
+                    680.0,
+                    400.0,
                     |this, ui, _ctx| {
                         let accent = this.config.accent();
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 22.0;
                             egui::Frame::NONE
-                                .fill(Color32::WHITE)
+                                .fill(if is_on {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(24, 30, 44)
+                                })
                                 .stroke(Stroke::new(2.0_f32, accent))
                                 .corner_radius(CornerRadius::same(16))
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
                                     let qr_px = 186.0;
                                     let (qr_rect, _) = ui.allocate_exact_size(Vec2::splat(qr_px), Sense::hover());
-                                    let p = ui.painter();
-                                    if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
-                                        let width = code.width();
-                                        let cell = qr_px / width as f32;
-                                        for y in 0..width {
-                                            for x in 0..width {
-                                                if code[(x, y)] == qrcode::Color::Dark {
-                                                    let min = Pos2::new(
-                                                        qr_rect.left() + x as f32 * cell,
-                                                        qr_rect.top() + y as f32 * cell,
-                                                    );
-                                                    p.rect_filled(
-                                                        Rect::from_min_max(
-                                                            min,
-                                                            Pos2::new(min.x + cell + 0.35, min.y + cell + 0.35),
-                                                        ),
-                                                        0.0,
-                                                        Color32::from_rgb(14, 18, 28),
-                                                    );
+                                    if is_on {
+                                        let p = ui.painter();
+                                        if let Ok(code) = qrcode::QrCode::new(url.as_bytes()) {
+                                            let width = code.width();
+                                            let cell = qr_px / width as f32;
+                                            for y in 0..width {
+                                                for x in 0..width {
+                                                    if code[(x, y)] == qrcode::Color::Dark {
+                                                        let min = Pos2::new(
+                                                            qr_rect.left() + x as f32 * cell,
+                                                            qr_rect.top() + y as f32 * cell,
+                                                        );
+                                                        p.rect_filled(
+                                                            Rect::from_min_max(
+                                                                min,
+                                                                Pos2::new(min.x + cell + 0.35, min.y + cell + 0.35),
+                                                            ),
+                                                            0.0,
+                                                            Color32::from_rgb(14, 18, 28),
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
+                                    } else {
+                                        ui.painter().text(
+                                            qr_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            "Companion\nOFF",
+                                            FontId::proportional(16.0),
+                                            Color32::from_rgb(165, 180, 205),
+                                        );
                                     }
                                 });
 
@@ -9347,7 +10521,7 @@ impl AstryxTvApp {
                                         .strong()
                                         .color(Color32::WHITE),
                                 );
-                                ui.add_space(8.0);
+                                ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
                                         "Scan the QR code on the same Wi-Fi to:\n• Search & set any Weather City worldwide\n• Upload custom 4K wallpapers from your gallery\n• Clear RAM, switch themes & toggle HUD Overlay\n• Download or restore full JSON settings backups",
@@ -9355,24 +10529,87 @@ impl AstryxTvApp {
                                     .font(FontId::proportional(12.5))
                                     .color(Color32::from_rgb(200, 214, 236)),
                                 );
-                                ui.add_space(12.0);
+                                ui.add_space(10.0);
                                 egui::Frame::NONE
                                     .fill(Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 32))
                                     .stroke(Stroke::new(1.0_f32, accent))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(egui::Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
+                                        let status_line = if is_on {
+                                            url.clone()
+                                        } else {
+                                            "Server stopped — enable below".to_string()
+                                        };
                                         ui.label(
-                                            RichText::new(&url)
-                                                .font(FontId::proportional(13.5))
+                                            RichText::new(status_line)
+                                                .font(FontId::proportional(12.0))
                                                 .strong()
                                                 .color(Color32::WHITE),
                                         );
+                                        if is_on && !tok.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("Pairing Token: {tok}"))
+                                                    .font(FontId::proportional(11.5))
+                                                    .color(Color32::from_rgb(186, 210, 245)),
+                                            );
+                                        }
                                     });
+                                ui.add_space(10.0);
+                                ui.horizontal(|ui| {
+                                    let toggle_lbl = if this.config.web_companion_enabled {
+                                        "Companion: ON"
+                                    } else {
+                                        "Companion: OFF"
+                                    };
+                                    if Self::modal_btn(
+                                        ui,
+                                        toggle_lbl,
+                                        this.config.web_companion_enabled,
+                                        this.modal_focus == 0 && !this.modal_close_focused,
+                                        accent,
+                                    ) {
+                                        action = Some(0);
+                                    }
+                                    ui.add_space(8.0);
+                                    if Self::modal_btn(
+                                        ui,
+                                        "Rotate Token",
+                                        false,
+                                        this.modal_focus == 1 && !this.modal_close_focused,
+                                        accent,
+                                    ) {
+                                        action = Some(1);
+                                    }
+                                });
                             });
                         });
                     },
                 );
+
+                if let Some(a) = action {
+                    if a == 0 {
+                        self.config.web_companion_enabled = !self.config.web_companion_enabled;
+                        if self.config.web_companion_enabled {
+                            self.local_ip = bridge::get_local_ip();
+                            self.web_companion.start(
+                                self.web_tx.clone(),
+                                ctx.clone(),
+                                bridge::get_cache_dir(),
+                                self.config_snapshot.clone(),
+                                &self.local_ip,
+                            );
+                            self.show_toast("Phone Companion Server ON");
+                        } else {
+                            self.web_companion.stop();
+                            self.show_toast("Phone Companion Server OFF");
+                        }
+                        self.save_config();
+                    } else {
+                        let _ = self.web_companion.rotate_token();
+                        self.show_toast("Rotated pairing token — rescan QR code");
+                    }
+                }
             }
 
             ActiveModal::Backup => {
@@ -9426,7 +10663,7 @@ impl AstryxTvApp {
 
                 if let Some(a) = action {
                     if a == 0 {
-                        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
+                        if let Ok(json) = serde_json::to_string_pretty(&self.config.sanitized_for_export()) {
                             let res = bridge::export_backup(&json);
                             if res.starts_with("ERR:") {
                                 self.show_toast(format!("Backup error: {res}"));
@@ -9439,10 +10676,7 @@ impl AstryxTvApp {
                         if raw.is_empty() {
                             self.show_toast("No backup file found yet");
                         } else if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&raw) {
-                            self.config = cfg;
-                            self.save_config();
-                            self.spawn_load_weather(ctx.clone());
-                            self.ensure_wallpaper(ctx.clone());
+                            self.apply_restored_config(cfg, ctx, false);
                             self.show_toast("✓ Restored launcher backup!");
                             self.close_modal_step();
                         } else {
@@ -9708,7 +10942,7 @@ impl AstryxTvApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 12.0;
 
-                                // Interactive Weather chip
+                                // Interactive Weather chip with sculpted 3D vector icon
                                 if self.config.show_weather {
                                     let w_focused = self.modal == ActiveModal::None
                                         && self.focus == FocusTarget::Weather;
@@ -9719,10 +10953,13 @@ impl AstryxTvApp {
                                         .next()
                                         .unwrap_or("London")
                                         .trim();
-                                    let w_txt = if let Some(w) = &self.weather {
-                                        format!("{} {} · {city_short} ›", self.fmt_temp(w.temp_c), w.condition)
+                                    let (w_cond, w_txt) = if let Some(w) = &self.weather {
+                                        (
+                                            w.condition,
+                                            format!("{} {} · {city_short} ›", self.fmt_temp(w.temp_c), w.condition),
+                                        )
                                     } else {
-                                        format!("{city_short} Weather ›")
+                                        ("Cloudy", format!("{city_short} Weather ›"))
                                     };
                                     let w_fill = if w_focused {
                                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
@@ -9732,22 +10969,30 @@ impl AstryxTvApp {
                                     let w_stroke = if w_focused {
                                         Stroke::new(1.8_f32, accent)
                                     } else {
-                                        Stroke::NONE
+                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
                                     };
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(w_txt)
-                                                    .font(FontId::proportional(13.0))
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(w_fill)
-                                            .stroke(w_stroke)
-                                            .corner_radius(CornerRadius::same(14)),
-                                        )
-                                        .clicked()
-                                    {
+                                    let t_fx = self.start_time.elapsed().as_secs_f32();
+                                    let w_resp = egui::Frame::NONE
+                                        .fill(w_fill)
+                                        .stroke(w_stroke)
+                                        .corner_radius(CornerRadius::same(14))
+                                        .inner_margin(egui::Margin::symmetric(10, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let (wr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                                                Self::draw_weather_icon(ui.painter(), wr.center(), w_cond, 0.85, t_fx);
+                                                ui.label(
+                                                    RichText::new(w_txt)
+                                                        .font(FontId::proportional(13.0))
+                                                        .strong()
+                                                        .color(Color32::WHITE),
+                                                );
+                                            });
+                                        })
+                                        .response
+                                        .interact(Sense::click());
+                                    if w_resp.clicked() {
                                         self.focus = FocusTarget::Weather;
                                         self.open_modal(ActiveModal::Weather);
                                     }
@@ -9755,9 +11000,14 @@ impl AstryxTvApp {
 
                                 ui.separator();
 
-                                // Crisp vector quick-action icons (includes Gemini AI sparkle when enabled)
+                                // Crisp vector quick-action icons (includes Gemini AI & AirPlay/Cast when enabled)
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let items = self.dock_items();
+                                let ap_snap = self.airplay.snapshot();
+                                let is_casting_now = self.cast_playback.active
+                                    || ap_snap.audio_active
+                                    || ap_snap.video_active
+                                    || ap_snap.photo_active;
                                 for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
                                     let focused = self.modal == ActiveModal::None
                                         && self.focus == FocusTarget::Dock(pos);
@@ -9807,6 +11057,8 @@ impl AstryxTvApp {
                                         }
                                     } else if action_id == 7 && !focused {
                                         accent
+                                    } else if action_id == 8 && is_casting_now {
+                                        Color32::from_rgb(52, 211, 153)
                                     } else if focused {
                                         Color32::WHITE
                                     } else {
@@ -9840,6 +11092,19 @@ impl AstryxTvApp {
                                             rect.right_top() + Vec2::new(-4.0, 4.0),
                                             3.6,
                                             Color32::from_rgb(52, 211, 153),
+                                        );
+                                    } else if action_id == 8 {
+                                        let dot_c = if is_casting_now {
+                                            Color32::from_rgb(52, 211, 153)
+                                        } else if self.config.airplay_enabled || self.cast_env.google_cast_installed {
+                                            Color32::from_rgb(56, 189, 248)
+                                        } else {
+                                            Color32::from_rgb(148, 163, 184)
+                                        };
+                                        p.circle_filled(
+                                            rect.right_bottom() + Vec2::new(-4.5, -4.5),
+                                            3.0,
+                                            dot_c,
                                         );
                                     }
                                     if resp.clicked() {
@@ -9894,7 +11159,11 @@ impl AstryxTvApp {
                 .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 86.0))
                 .order(egui::Order::Middle)
                 .show(ctx, |ui| {
-                    self.draw_a2ui_surfaces(ui);
+                    ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            self.draw_a2ui_surfaces(ui);
+                        });
                 });
         }
 
@@ -10352,8 +11621,7 @@ impl eframe::App for AstryxTvApp {
             && self.last_sat_refresh.elapsed() > Duration::from_secs(600)
         {
             self.last_sat_refresh = Instant::now();
-            self.wallpaper_loading = None;
-            self.wallpaper_tex = None;
+            self.invalidate_wallpaper();
             self.ensure_wallpaper(ctx.clone());
         }
 
@@ -10542,6 +11810,7 @@ impl eframe::App for AstryxTvApp {
         // Interactive Clear RAM & Live Status Pill (bottom-left, D-pad Down from apps to focus!)
         let mut do_clear_ram = false;
         let mut do_play_pause = false;
+        let mut do_open_cast = false;
         {
             let accent = self.config.accent();
             let ram_focused = self.modal == ActiveModal::None && self.focus == FocusTarget::RamPill;
@@ -10613,6 +11882,38 @@ impl eframe::App for AstryxTvApp {
                         if resp.clicked() {
                             self.focus = FocusTarget::RamPill;
                             do_clear_ram = true;
+                        }
+
+                        // Live AirPlay / Cast Active Pill (clickable to open Cast Hub)
+                        let ap_pill = self.airplay.snapshot();
+                        if ap_pill.audio_active || self.cast_playback.active {
+                            let cast_lbl = if ap_pill.audio_active {
+                                if ap_pill.now_playing_title.is_empty() {
+                                    "AirPlay Audio Active".to_string()
+                                } else {
+                                    format!("AirPlay · {}", ap_pill.now_playing_title)
+                                }
+                            } else {
+                                format!("{} · {}", self.cast_playback.source, self.cast_playback.title)
+                            };
+                            let c_resp = egui::Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 54))
+                                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(52, 211, 153)))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(egui::Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(cast_lbl)
+                                            .font(FontId::proportional(11.5))
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    );
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if c_resp.clicked() {
+                                do_open_cast = true;
+                            }
                         }
 
                         // Live Now Playing Pill (clickable to Play/Pause active media)
@@ -10693,6 +11994,12 @@ impl eframe::App for AstryxTvApp {
         if do_play_pause {
             bridge::media_play_pause();
             self.show_toast("Toggled Play / Pause");
+        }
+        if do_open_cast {
+            self.local_ip = bridge::get_local_ip();
+            bridge::refresh_google_cast_discovery();
+            self.spawn_refresh_cast_env(ctx.clone());
+            self.open_modal(ActiveModal::CastHub);
         }
 
         // Subtle bottom-right remote control hint pill
