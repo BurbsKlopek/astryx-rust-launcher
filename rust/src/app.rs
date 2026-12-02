@@ -2307,33 +2307,38 @@ impl AstryxTvApp {
 
         // Real-time 60fps GPU atmospheric weather effects (3-depth parallax rain, glass droplets,
         // forked lightning, cinema bokeh snow, volumetric clouds/fog, god-rays & spectral stars)
-        let fx_target: Option<(WeatherScene, bool)> = match scene {
-            WeatherScene::ClearDay
-            | WeatherScene::Golden
-            | WeatherScene::ClearNight
-            | WeatherScene::Cloudy
-            | WeatherScene::Fog
-            | WeatherScene::Rain
-            | WeatherScene::Storm
-            | WeatherScene::Snow
-            | WeatherScene::LiveEarth => Some((scene, false)),
-            WeatherScene::LiveUkSat | WeatherScene::CustomLocal if self.config.weather_fx_overlay => {
-                self.weather.as_ref().and_then(|w| match w.scene {
-                    WeatherScene::Rain
-                    | WeatherScene::Storm
-                    | WeatherScene::Snow
-                    | WeatherScene::Fog
-                    | WeatherScene::Cloudy
-                    | WeatherScene::Golden
-                    | WeatherScene::ClearDay
-                    | WeatherScene::ClearNight => Some((w.scene, true)),
-                    _ => None,
-                })
+        let allow_fx = matches!(self.modal, ActiveModal::None | ActiveModal::Theme);
+        let fx_target: Option<(WeatherScene, bool)> = if allow_fx {
+            match scene {
+                WeatherScene::ClearDay
+                | WeatherScene::Golden
+                | WeatherScene::ClearNight
+                | WeatherScene::Cloudy
+                | WeatherScene::Fog
+                | WeatherScene::Rain
+                | WeatherScene::Storm
+                | WeatherScene::Snow
+                | WeatherScene::LiveEarth => Some((scene, false)),
+                WeatherScene::LiveUkSat | WeatherScene::CustomLocal if self.config.weather_fx_overlay => {
+                    self.weather.as_ref().and_then(|w| match w.scene {
+                        WeatherScene::Rain
+                        | WeatherScene::Storm
+                        | WeatherScene::Snow
+                        | WeatherScene::Fog
+                        | WeatherScene::Cloudy
+                        | WeatherScene::Golden
+                        | WeatherScene::ClearDay
+                        | WeatherScene::ClearNight => Some((w.scene, true)),
+                        _ => None,
+                    })
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
 
-        let mut need_continuous_repaint = motion;
+        let mut need_continuous_repaint = motion && allow_fx;
         if let Some((fx_scene, overlay_only)) = fx_target {
             let (wind_kmh, humidity) = self
                 .weather
@@ -2426,10 +2431,10 @@ impl AstryxTvApp {
             | WeatherScene::Fog
             | WeatherScene::ClearDay
             | WeatherScene::Golden => {
-                [if vrr { 40.0 } else { 30.0 }, 30.0, 24.0][tier]
+                [60.0, if vrr { 40.0 } else { 30.0 }, 24.0][tier]
             }
             WeatherScene::LiveUkSat | WeatherScene::LiveEarth | WeatherScene::CustomLocal => {
-                [30.0, 24.0, 24.0][tier]
+                [if vrr { 40.0 } else { 30.0 }, 30.0, 24.0][tier]
             }
             _ => [30.0, 24.0, 24.0][tier],
         };
@@ -2465,14 +2470,18 @@ impl AstryxTvApp {
             self.fps_window_start = Instant::now();
         }
 
-        if self.last_hz_poll.elapsed() >= Duration::from_secs(1) {
+        if self.vrr_supported && self.last_hz_poll.elapsed() >= Duration::from_secs(1) {
             self.display_hz = bridge::get_refresh_rate();
             self.last_hz_poll = Instant::now();
         }
 
         if self.config.auto_bg_fps && wants_bg_anim && !wants_high_fps && !ambient_mode {
             let budget_ms = 1000.0 / self.adaptive_bg_fps.max(20.0);
-            if self.frame_time_ms_ema > budget_ms * 1.18
+            let running_vsync =
+                self.adaptive_bg_fps >= self.display_hz.min(self.max_display_hz) - 2.0;
+            let overloaded = self.cpu_time_ms_ema > budget_ms * 0.72
+                || (running_vsync && self.frame_time_ms_ema > budget_ms * 1.22);
+            if overloaded
                 && self.adaptive_bg_tier < 2
                 && self.last_tier_change_at.elapsed() >= Duration::from_millis(1500)
             {
@@ -2480,7 +2489,7 @@ impl AstryxTvApp {
                 self.last_tier_change_at = Instant::now();
             } else if self.adaptive_bg_tier > 0
                 && self.cpu_time_ms_ema < budget_ms * 0.45
-                && self.frame_time_ms_ema <= budget_ms * 1.08
+                && (!running_vsync || self.frame_time_ms_ema <= budget_ms * 1.08)
                 && self.last_tier_change_at.elapsed() >= Duration::from_secs(4)
             {
                 self.adaptive_bg_tier -= 1;
@@ -2497,8 +2506,10 @@ impl AstryxTvApp {
         } else {
             0.0
         };
+        let vsync_paced =
+            !ambient_mode && target_fps >= self.display_hz.min(self.max_display_hz) - 2.0;
 
-        if self.config.allow_vrr {
+        if self.config.allow_vrr && self.vrr_supported {
             let ramp_up = target_fps > self.last_vrr_vote_hz + 1.0;
             let step_down = (target_fps < self.last_vrr_vote_hz - 1.0 || (target_fps == 0.0 && self.last_vrr_vote_hz > 0.0))
                 && (ambient_mode || self.last_vrr_vote_at.elapsed() >= Duration::from_millis(1500));
@@ -2511,12 +2522,12 @@ impl AstryxTvApp {
 
         if ambient_mode {
             ctx.request_repaint_after(Duration::from_millis(500));
-        } else if target_fps >= self.max_display_hz.max(60.0) - 1.5 {
+        } else if vsync_paced {
             ctx.request_repaint();
         } else if target_fps >= 1.0 {
             let period_ms = (1000.0 / target_fps).round() as u64;
             let elapsed_ms = frame_start.elapsed().as_millis() as u64;
-            let wait_ms = period_ms.saturating_sub(elapsed_ms).max(4);
+            let wait_ms = period_ms.saturating_sub(elapsed_ms + 5).max(4);
             ctx.request_repaint_after(Duration::from_millis(wait_ms));
         } else {
             let subsec_ms = Local::now().timestamp_subsec_millis().min(999) as u64;
@@ -2530,7 +2541,7 @@ impl AstryxTvApp {
             ctx.request_repaint_after(Duration::from_millis(wait_ms));
         }
 
-        self.last_frame_was_paced_anim = target_fps >= 1.0;
+        self.last_frame_was_paced_anim = target_fps >= 1.0 && vsync_paced;
         self.last_frame_start = frame_start;
     }
 
@@ -3354,6 +3365,165 @@ impl AstryxTvApp {
         }
     }
 
+    fn draw_dock_collapsed_trigger(
+        &mut self,
+        ui: &mut Ui,
+        size: f32,
+        dot_off: f32,
+        accent: Color32,
+        has_badge: bool,
+    ) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+        let p = ui.painter();
+        p.circle_filled(
+            rect.center(),
+            size * 0.44,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+        );
+        let c = rect.center();
+        for dx in [-4.5_f32, 0.0, 4.5] {
+            p.circle_filled(
+                c + Vec2::new(dx, 0.0),
+                1.5,
+                Color32::from_rgb(220, 230, 245),
+            );
+        }
+        if has_badge {
+            p.circle_filled(
+                rect.right_top() + Vec2::new(-dot_off, dot_off),
+                3.4,
+                accent,
+            );
+        }
+        if resp.clicked() {
+            self.focus = FocusTarget::Dock(0);
+            self.focus_changed_at = Instant::now();
+        }
+        resp.on_hover_text("Expand Quick Actions");
+    }
+
+    fn draw_dock_action_buttons(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        id_prefix: &str,
+        slot_sz: f32,
+        base_r: f32,
+        dot_off: f32,
+    ) {
+        let accent = self.config.accent();
+        let items = self.dock_items();
+        let ap_snap = self.airplay.snapshot();
+        let is_casting_now = self.cast_playback.active
+            || ap_snap.audio_active
+            || ap_snap.video_active
+            || ap_snap.photo_active;
+        for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
+            let focused =
+                self.modal == ActiveModal::None && self.focus == FocusTarget::Dock(pos);
+            let anim = ctx.animate_bool_with_time(
+                egui::Id::new((id_prefix, action_id)),
+                focused,
+                0.12,
+            );
+            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(slot_sz), Sense::click());
+            let p = ui.painter();
+            let r = base_r + anim * 1.8;
+            if anim > 0.01 {
+                p.circle_filled(
+                    rect.center(),
+                    r,
+                    Color32::from_rgba_unmultiplied(
+                        accent.r(),
+                        accent.g(),
+                        accent.b(),
+                        (anim * 74.0) as u8,
+                    ),
+                );
+                p.circle_stroke(
+                    rect.center(),
+                    r,
+                    Stroke::new(1.0_f32 + anim, accent),
+                );
+            } else {
+                p.circle_filled(
+                    rect.center(),
+                    base_r,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                );
+            }
+            let icon_color = if action_id == 1 {
+                if self.status.is_vpn_active {
+                    if focused {
+                        Color32::from_rgb(74, 222, 128)
+                    } else {
+                        Color32::from_rgb(52, 211, 153)
+                    }
+                } else if focused {
+                    Color32::from_rgb(252, 138, 138)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                }
+            } else if action_id == 7 && !focused {
+                accent
+            } else if action_id == 8 && is_casting_now {
+                Color32::from_rgb(52, 211, 153)
+            } else if focused {
+                Color32::WHITE
+            } else {
+                Color32::from_rgb(225, 232, 245)
+            };
+            Self::draw_dock_icon(p, rect.center(), action_id, icon_color);
+            if action_id == 0 {
+                let dot_c = if self.status.is_connected {
+                    Color32::from_rgb(52, 211, 153)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                p.circle_filled(
+                    rect.right_bottom() + Vec2::new(-dot_off, -dot_off),
+                    3.0,
+                    dot_c,
+                );
+            } else if action_id == 1 {
+                let dot_c = if self.status.is_vpn_active {
+                    Color32::from_rgb(52, 211, 153)
+                } else {
+                    Color32::from_rgb(248, 113, 113)
+                };
+                p.circle_filled(
+                    rect.right_bottom() + Vec2::new(-dot_off, -dot_off),
+                    3.0,
+                    dot_c,
+                );
+            } else if action_id == 6 && self.has_update_available() {
+                p.circle_filled(
+                    rect.right_top() + Vec2::new(-dot_off, dot_off),
+                    3.6,
+                    Color32::from_rgb(52, 211, 153),
+                );
+            } else if action_id == 8 {
+                let dot_c = if is_casting_now {
+                    Color32::from_rgb(52, 211, 153)
+                } else if self.config.airplay_enabled || self.cast_env.google_cast_installed {
+                    Color32::from_rgb(56, 189, 248)
+                } else {
+                    Color32::from_rgb(148, 163, 184)
+                };
+                p.circle_filled(
+                    rect.right_bottom() + Vec2::new(-dot_off, -dot_off),
+                    3.0,
+                    dot_c,
+                );
+            }
+            if resp.clicked() {
+                self.focus = FocusTarget::Dock(pos);
+                self.trigger_dock_action(action_id, ctx);
+            }
+            resp.on_hover_text(tip);
+        }
+    }
+
     fn draw_top_dock(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let accent = self.config.accent();
         let dock_fill = self.config.dock_fill();
@@ -3383,139 +3553,77 @@ impl AstryxTvApp {
                 });
         }
 
-        // Reserve top space below the top-right 7-icon capsule
+        // Reserve top space below the top-right dock pill
         ui.add_space(44.0);
+
+        let pill_focused =
+            self.modal == ActiveModal::None && matches!(self.focus, FocusTarget::Dock(_));
+        let expand_t = ctx.animate_bool_with_time(
+            egui::Id::new("classic_top_dock_expand"),
+            pill_focused,
+            0.16,
+        );
+        let ease = 1.0 - (1.0 - expand_t).powi(3);
+        let item_count = self.dock_items().len();
+        let full_icons_w =
+            item_count as f32 * 34.0 + item_count.saturating_sub(1) as f32 * 6.0;
+        let ap_snap = self.airplay.snapshot();
+        let has_badge = self.cast_playback.active
+            || ap_snap.audio_active
+            || ap_snap.video_active
+            || ap_snap.photo_active
+            || self.has_update_available();
 
         egui::Area::new(egui::Id::new("top_dock_capsule"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-28.0, 14.0))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
+                let stroke = if pill_focused {
+                    Stroke::new(
+                        1.4_f32,
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 180),
+                    )
+                } else {
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42))
+                };
+                let margin = if ease <= 0.02 {
+                    egui::Margin::symmetric(6, 6)
+                } else {
+                    egui::Margin::symmetric(10, 6)
+                };
                 egui::Frame::NONE
                     .fill(dock_fill)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                    ))
+                    .stroke(stroke)
                     .corner_radius(CornerRadius::same(22))
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .inner_margin(margin)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let items = self.dock_items();
-                            let ap_snap = self.airplay.snapshot();
-                            let is_casting_now = self.cast_playback.active
-                                || ap_snap.audio_active
-                                || ap_snap.video_active
-                                || ap_snap.photo_active;
-                            for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
-                                let focused =
-                                    self.modal == ActiveModal::None && self.focus == FocusTarget::Dock(pos);
-                                let anim = ctx.animate_bool_with_time(
-                                    egui::Id::new(("dock_focus", action_id)),
-                                    focused,
-                                    0.12,
+                            if ease <= 0.02 {
+                                self.draw_dock_collapsed_trigger(
+                                    ui,
+                                    34.0,
+                                    5.0,
+                                    Color32::from_rgb(52, 211, 153),
+                                    has_badge,
                                 );
-                                let size = Vec2::splat(34.0);
-                                let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-                                let p = ui.painter();
-
-                                let r = 15.5 + anim * 1.8;
-                                if anim > 0.01 {
-                                    p.circle_filled(
-                                        rect.center(),
-                                        r,
-                                        Color32::from_rgba_unmultiplied(
-                                            accent.r(),
-                                            accent.g(),
-                                            accent.b(),
-                                            (anim * 70.0) as u8,
-                                        ),
-                                    );
-                                    p.circle_stroke(
-                                        rect.center(),
-                                        r,
-                                        Stroke::new(1.0_f32 + anim, accent),
-                                    );
-                                } else {
-                                    p.circle_filled(
-                                        rect.center(),
-                                        15.5,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                    );
-                                }
-
-                                let icon_color = if action_id == 1 {
-                                    if self.status.is_vpn_active {
-                                        if focused {
-                                            Color32::from_rgb(74, 222, 128)
-                                        } else {
-                                            Color32::from_rgb(52, 211, 153)
-                                        }
-                                    } else if focused {
-                                        Color32::from_rgb(252, 138, 138)
-                                    } else {
-                                        Color32::from_rgb(248, 113, 113)
-                                    }
-                                } else if action_id == 7 && !focused {
-                                    accent
-                                } else if action_id == 8 && is_casting_now {
-                                    Color32::from_rgb(52, 211, 153)
-                                } else if focused {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(225, 232, 245)
-                                };
-                                Self::draw_dock_icon(p, rect.center(), action_id, icon_color);
-
-                                // Live status indicator dots for Wi-Fi (0), VPN (1), Settings updates (6), and Cast (8)
-                                if action_id == 0 {
-                                    let dot_c = if self.status.is_connected {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else {
-                                        Color32::from_rgb(248, 113, 113)
-                                    };
-                                    p.circle_filled(
-                                        rect.right_bottom() + Vec2::new(-5.0, -5.0),
-                                        3.2,
-                                        dot_c,
-                                    );
-                                } else if action_id == 1 {
-                                    let dot_c = if self.status.is_vpn_active {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else {
-                                        Color32::from_rgb(248, 113, 113)
-                                    };
-                                    p.circle_filled(
-                                        rect.right_bottom() + Vec2::new(-5.0, -5.0),
-                                        3.2,
-                                        dot_c,
-                                    );
-                                } else if action_id == 6 && self.has_update_available() {
-                                    p.circle_filled(
-                                        rect.right_top() + Vec2::new(-4.5, 4.5),
-                                        3.8,
-                                        Color32::from_rgb(52, 211, 153),
-                                    );
-                                } else if action_id == 8 {
-                                    let dot_c = if is_casting_now {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else if self.config.airplay_enabled || self.cast_env.google_cast_installed {
-                                        Color32::from_rgb(56, 189, 248)
-                                    } else {
-                                        Color32::from_rgb(148, 163, 184)
-                                    };
-                                    p.circle_filled(
-                                        rect.right_bottom() + Vec2::new(-5.0, -5.0),
-                                        3.2,
-                                        dot_c,
-                                    );
-                                }
-
-                                if resp.clicked() {
-                                    self.focus = FocusTarget::Dock(pos);
-                                    self.trigger_dock_action(action_id, ctx);
-                                }
-                                resp.on_hover_text(tip);
+                            } else {
+                                let reveal_w = (full_icons_w * ease).max(1.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(reveal_w, 34.0),
+                                    egui::Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                        self.draw_dock_action_buttons(
+                                            ui,
+                                            ctx,
+                                            "dock_focus",
+                                            34.0,
+                                            15.5,
+                                            5.0,
+                                        );
+                                    },
+                                );
                             }
                         });
                     });
@@ -4187,7 +4295,7 @@ impl AstryxTvApp {
         else if tab == 2 {
             let t = self.start_time.elapsed().as_secs_f32();
             if !self.config.lightweight_mode {
-                ctx.request_repaint_after(Duration::from_millis(45));
+                ctx.request_repaint_after(Duration::from_millis(24));
             }
             let orb_c = Pos2::new(rect.center().x, rect.center().y - 12.0);
             let active = self.config.gemini_enabled;
@@ -11260,21 +11368,57 @@ impl AstryxTvApp {
                         });
                 });
 
+            let pill_focused = self.modal == ActiveModal::None
+                && matches!(self.focus, FocusTarget::Weather | FocusTarget::Dock(_));
+            let expand_t = ctx.animate_bool_with_time(
+                egui::Id::new("zenith_top_bar_expand"),
+                pill_focused,
+                0.16,
+            );
+            let ease = 1.0 - (1.0 - expand_t).powi(3);
+            let item_count = self.dock_items().len();
+            let full_icons_w =
+                item_count as f32 * 32.0 + item_count.saturating_sub(1) as f32 * 6.0;
+            let ap_snap = self.airplay.snapshot();
+            let has_badge = self.cast_playback.active
+                || ap_snap.audio_active
+                || ap_snap.video_active
+                || ap_snap.photo_active
+                || self.has_update_available();
+
             egui::Area::new(egui::Id::new("zenith_top_bar"))
                 .anchor(Align2::RIGHT_TOP, Vec2::new(-28.0, 18.0))
                 .order(egui::Order::Middle)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(dock_fill)
-                        .stroke(Stroke::new(
+                    let bar_stroke = if pill_focused {
+                        Stroke::new(
+                            1.4_f32,
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                180,
+                            ),
+                        )
+                    } else {
+                        Stroke::new(
                             1.0_f32,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-                        ))
+                        )
+                    };
+                    let bar_margin = if ease <= 0.02 {
+                        egui::Margin::symmetric(10, 6)
+                    } else {
+                        egui::Margin::symmetric(16, 8)
+                    };
+                    egui::Frame::NONE
+                        .fill(dock_fill)
+                        .stroke(bar_stroke)
                         .corner_radius(CornerRadius::same(26))
-                        .inner_margin(egui::Margin::symmetric(16, 8))
+                        .inner_margin(bar_margin)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 12.0;
+                                ui.spacing_mut().item_spacing.x = 8.0;
 
                                 // Interactive Weather chip with sculpted 3D vector icon
                                 if self.config.show_weather {
@@ -11288,12 +11432,23 @@ impl AstryxTvApp {
                                         .unwrap_or("London")
                                         .trim();
                                     let (w_cond, w_txt) = if let Some(w) = &self.weather {
-                                        (
-                                            w.condition,
-                                            format!("{} {} · {city_short} ›", self.fmt_temp(w.temp_c), w.condition),
-                                        )
+                                        let txt = if ease < 0.15 {
+                                            self.fmt_temp(w.temp_c)
+                                        } else {
+                                            format!(
+                                                "{} {} · {city_short} ›",
+                                                self.fmt_temp(w.temp_c),
+                                                w.condition
+                                            )
+                                        };
+                                        (w.condition, txt)
                                     } else {
-                                        ("Cloudy", format!("{city_short} Weather ›"))
+                                        let txt = if ease < 0.15 {
+                                            "Weather".to_string()
+                                        } else {
+                                            format!("{city_short} Weather ›")
+                                        };
+                                        ("Cloudy", txt)
                                     };
                                     let w_fill = if w_focused {
                                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
@@ -11327,125 +11482,46 @@ impl AstryxTvApp {
                                         .response
                                         .interact(Sense::click());
                                     if w_resp.clicked() {
-                                        self.focus = FocusTarget::Weather;
-                                        self.open_modal(ActiveModal::Weather);
+                                        if pill_focused {
+                                            self.focus = FocusTarget::Weather;
+                                            self.open_modal(ActiveModal::Weather);
+                                        } else {
+                                            self.focus = FocusTarget::Weather;
+                                            self.focus_changed_at = Instant::now();
+                                        }
                                     }
                                 }
 
-                                ui.separator();
-
-                                // Crisp vector quick-action icons (includes Gemini AI & AirPlay/Cast when enabled)
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let items = self.dock_items();
-                                let ap_snap = self.airplay.snapshot();
-                                let is_casting_now = self.cast_playback.active
-                                    || ap_snap.audio_active
-                                    || ap_snap.video_active
-                                    || ap_snap.photo_active;
-                                for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
-                                    let focused = self.modal == ActiveModal::None
-                                        && self.focus == FocusTarget::Dock(pos);
-                                    let anim = ctx.animate_bool_with_time(
-                                        egui::Id::new(("zenith_dock_focus", action_id)),
-                                        focused,
-                                        0.12,
+                                // Crisp vector quick-action icons (collapsed to ••• until highlighted)
+                                if ease <= 0.02 {
+                                    self.draw_dock_collapsed_trigger(
+                                        ui,
+                                        28.0,
+                                        4.0,
+                                        Color32::from_rgb(52, 211, 153),
+                                        has_badge,
                                     );
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-                                    let p = ui.painter();
-                                    let r = 14.5 + anim * 1.8;
-                                    if anim > 0.01 {
-                                        p.circle_filled(
-                                            rect.center(),
-                                            r,
-                                            Color32::from_rgba_unmultiplied(
-                                                accent.r(),
-                                                accent.g(),
-                                                accent.b(),
-                                                (anim * 75.0) as u8,
-                                            ),
-                                        );
-                                        p.circle_stroke(
-                                            rect.center(),
-                                            r,
-                                            Stroke::new(1.0_f32 + anim, accent),
-                                        );
-                                    } else {
-                                        p.circle_filled(
-                                            rect.center(),
-                                            14.5,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                                        );
+                                } else {
+                                    if self.config.show_weather {
+                                        ui.separator();
                                     }
-                                    let icon_color = if action_id == 1 {
-                                        if self.status.is_vpn_active {
-                                            if focused {
-                                                Color32::from_rgb(74, 222, 128)
-                                            } else {
-                                                Color32::from_rgb(52, 211, 153)
-                                            }
-                                        } else if focused {
-                                            Color32::from_rgb(252, 138, 138)
-                                        } else {
-                                            Color32::from_rgb(248, 113, 113)
-                                        }
-                                    } else if action_id == 7 && !focused {
-                                        accent
-                                    } else if action_id == 8 && is_casting_now {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else if focused {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_rgb(225, 232, 245)
-                                    };
-                                    Self::draw_dock_icon(p, rect.center(), action_id, icon_color);
-                                    if action_id == 0 {
-                                        let dot_c = if self.status.is_connected {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else {
-                                            Color32::from_rgb(248, 113, 113)
-                                        };
-                                        p.circle_filled(
-                                            rect.right_bottom() + Vec2::new(-4.5, -4.5),
-                                            3.0,
-                                            dot_c,
-                                        );
-                                    } else if action_id == 1 {
-                                        let dot_c = if self.status.is_vpn_active {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else {
-                                            Color32::from_rgb(248, 113, 113)
-                                        };
-                                        p.circle_filled(
-                                            rect.right_bottom() + Vec2::new(-4.5, -4.5),
-                                            3.0,
-                                            dot_c,
-                                        );
-                                    } else if action_id == 6 && self.has_update_available() {
-                                        p.circle_filled(
-                                            rect.right_top() + Vec2::new(-4.0, 4.0),
-                                            3.6,
-                                            Color32::from_rgb(52, 211, 153),
-                                        );
-                                    } else if action_id == 8 {
-                                        let dot_c = if is_casting_now {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else if self.config.airplay_enabled || self.cast_env.google_cast_installed {
-                                            Color32::from_rgb(56, 189, 248)
-                                        } else {
-                                            Color32::from_rgb(148, 163, 184)
-                                        };
-                                        p.circle_filled(
-                                            rect.right_bottom() + Vec2::new(-4.5, -4.5),
-                                            3.0,
-                                            dot_c,
-                                        );
-                                    }
-                                    if resp.clicked() {
-                                        self.focus = FocusTarget::Dock(pos);
-                                        self.trigger_dock_action(action_id, ctx);
-                                    }
-                                    resp.on_hover_text(tip);
+                                    let reveal_w = (full_icons_w * ease).max(1.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(reveal_w, 32.0),
+                                        egui::Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                            self.draw_dock_action_buttons(
+                                                ui,
+                                                ctx,
+                                                "zenith_dock_focus",
+                                                32.0,
+                                                14.5,
+                                                4.5,
+                                            );
+                                        },
+                                    );
                                 }
                             });
                         });
@@ -12027,10 +12103,13 @@ impl eframe::App for AstryxTvApp {
             self.ambient_active = true;
         }
 
-        // Ambient Clock Screensaver Mode (static centered display with selectable style)
+        // Ambient Clock Screensaver Mode (centered clock + smooth live backdrop if animated)
         if self.ambient_active {
             self.draw_ambient_screensaver(ctx);
-            self.apply_frame_pacing(ctx, frame_start, false, false, true);
+            if bg_needs_anim {
+                self.adaptive_bg_fps = self.compute_optimal_bg_fps(false);
+            }
+            self.apply_frame_pacing(ctx, frame_start, false, bg_needs_anim, !bg_needs_anim);
             return;
         }
 
@@ -12484,10 +12563,11 @@ impl eframe::App for AstryxTvApp {
             .unwrap_or(false);
         let had_ui_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
         let wants_high_fps = had_ui_input
+            || self.last_input_at.elapsed() < Duration::from_millis(1500)
             || self.focus_changed
             || self.focus_changed_at.elapsed() < Duration::from_millis(420)
             || (self.modal != ActiveModal::None
-                && self.modal_opened_at.elapsed() < Duration::from_millis(180))
+                && self.modal_opened_at.elapsed() < Duration::from_millis(450))
             || self.gemini_listening
             || self.gemini_busy
             || toast_fading;

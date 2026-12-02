@@ -398,7 +398,7 @@ class RustLauncherActivity : NativeActivity() {
             if (surface == null || !surface.isValid || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
                 return
             }
-            val vote = if (!vrrEnabled) {
+            val vote = if (!vrrEnabled || !vrrSupported) {
                 maxRefreshRateHz.coerceIn(60f, 240f)
             } else if (targetHz <= 0.5f) {
                 0f
@@ -432,7 +432,7 @@ class RustLauncherActivity : NativeActivity() {
             }
             refreshDisplayCapabilities()
             val lp = window.attributes
-            if (vrrEnabled) {
+            if (vrrEnabled && vrrSupported) {
                 // Allow SurfaceFlinger seamless VRR / ARR transitions instead of locking a single mode
                 lp.preferredDisplayModeId = 0
                 lp.preferredRefreshRate = 0f
@@ -488,7 +488,11 @@ class RustLauncherActivity : NativeActivity() {
         vrrEnabled = enabled
         runOnUiThread {
             applyWindowDisplayMode()
-            applySurfaceFrameRate(activeSurface, if (enabled) 0f else maxRefreshRateHz, force = true)
+            applySurfaceFrameRate(
+                activeSurface,
+                if (enabled && vrrSupported) 0f else maxRefreshRateHz,
+                force = true
+            )
         }
     }
 
