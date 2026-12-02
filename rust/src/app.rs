@@ -12040,9 +12040,37 @@ impl eframe::App for AstryxTvApp {
 
                 let icon_d = self.config.icon_size.px();
                 let tile_w = icon_d + 30.0;
+                let tile_h = if self.config.show_labels {
+                    icon_d + 36.0
+                } else {
+                    icon_d + 16.0
+                };
                 let avail_w = ui.available_width().max(tile_w);
                 let cols = ((avail_w / (tile_w + 10.0)).floor() as usize).clamp(3, 10);
                 self.last_grid_cols = cols;
+
+                let row_step = tile_h + 9.0;
+                let fav_h = if favs.is_empty() {
+                    0.0
+                } else {
+                    let fav_rows = favs.len().div_ceil(cols).max(1) as f32;
+                    18.0 + 6.0 + fav_rows * (tile_h + 10.0) + 14.0
+                };
+                let app_rows = if visible.is_empty() {
+                    1.0
+                } else {
+                    visible.len().div_ceil(cols) as f32
+                };
+                let content_h = fav_h + app_rows * row_step;
+                let screen_h = ctx.screen_rect().height();
+                let scroll_top = ui.cursor().top();
+                let top_pad = if self.a2ui.surfaces.is_empty() {
+                    let centered_top = screen_h * 0.52 - content_h * 0.5;
+                    let min_hero_top = screen_h * 0.40;
+                    (centered_top.max(min_hero_top) - scroll_top).max(0.0)
+                } else {
+                    0.0
+                };
 
                 let mut to_launch: Option<String> = None;
                 let mut to_context: Option<String> = None;
@@ -12052,6 +12080,10 @@ impl eframe::App for AstryxTvApp {
                     .show(ui, |ui| {
                         // A2UI Live Agent Surfaces (when injected)
                         self.draw_a2ui_surfaces(ui);
+
+                        if top_pad > 0.0 {
+                            ui.add_space(top_pad);
+                        }
 
                         // Pinned Favorites Row (only if non-empty)
                         if !favs.is_empty() {
