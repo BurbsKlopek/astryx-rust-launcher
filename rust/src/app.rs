@@ -267,11 +267,11 @@ impl AstryxTvApp {
         bridge::set_egui_ctx(cc.egui_ctx.clone());
         Self::install_crisp_tv_fonts(&cc.egui_ctx);
 
-        // Smooth 4K vector tessellation (0.2 tolerance = visually perfect circles at 3x lower CPU cost)
+        // Smooth 4K vector tessellation (0.1 tolerance = ultra-crisp icons and curves at 4K)
         cc.egui_ctx.options_mut(|o| {
             o.tessellation_options.feathering = true;
             o.tessellation_options.feathering_size_in_pixels = 1.0;
-            o.tessellation_options.bezier_tolerance = 0.2;
+            o.tessellation_options.bezier_tolerance = 0.1;
             o.tessellation_options.round_text_to_pixels = true;
         });
 
@@ -641,10 +641,12 @@ impl AstryxTvApp {
         self.gemini_web_last_id = None;
         self.pending_custom_wallpaper = None;
         self.save_config();
-        let tol = if self.config.lightweight_mode { 0.6 } else { 0.2 };
+        let tol = if self.config.lightweight_mode { 0.6 } else { 0.1 };
         ctx.options_mut(|o| {
             o.tessellation_options.bezier_tolerance = tol;
         });
+        self.icon_textures.clear();
+        self.icon_loading.clear();
         bridge::set_vrr_enabled(self.config.allow_vrr);
         self.adaptive_bg_tier = 0;
         self.last_vrr_vote_hz = -1.0;
@@ -918,6 +920,23 @@ impl AstryxTvApp {
         });
     }
 
+    fn icon_pixel_size(&self) -> usize {
+        if self.config.lightweight_mode {
+            256
+        } else {
+            512
+        }
+    }
+
+    fn icon_texture_options() -> TextureOptions {
+        TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+        }
+    }
+
     fn request_icon(&mut self, pkg: &str, ctx: &egui::Context) {
         if self.icon_textures.contains_key(pkg) || self.icon_loading.contains(pkg) {
             return;
@@ -926,8 +945,9 @@ impl AstryxTvApp {
         let tx = self.tx.clone();
         let pkg_owned = pkg.to_string();
         let ctx_clone = ctx.clone();
+        let icon_px = self.icon_pixel_size();
         std::thread::spawn(move || {
-            let img = bridge::get_app_icon_circular(&pkg_owned);
+            let img = bridge::get_app_icon_circular(&pkg_owned, icon_px);
             let _ = tx.send(BgMsg::IconDone(pkg_owned, img));
             ctx_clone.request_repaint();
         });
@@ -968,9 +988,10 @@ impl AstryxTvApp {
                     if !pkgs.is_empty() {
                         let tx = self.tx.clone();
                         let ctx_c = ctx.clone();
+                        let icon_px = self.icon_pixel_size();
                         std::thread::spawn(move || {
                             for pkg in pkgs {
-                                let img = bridge::get_app_icon_circular(&pkg);
+                                let img = bridge::get_app_icon_circular(&pkg, icon_px);
                                 let _ = tx.send(BgMsg::IconDone(pkg, img));
                                 ctx_c.request_repaint();
                             }
@@ -983,7 +1004,7 @@ impl AstryxTvApp {
                         let tex = ctx.load_texture(
                             format!("icon_{pkg}"),
                             img,
-                            TextureOptions::LINEAR,
+                            Self::icon_texture_options(),
                         );
                         self.icon_textures.insert(pkg, tex);
                     }
@@ -1878,11 +1899,10 @@ impl AstryxTvApp {
                 if left {
                     if cur > 0 {
                         self.focus = FocusTarget::Dock(cur - 1);
-                    } else if is_zenith && has_weather {
-                        // In Zenith unified top bar, Weather sits directly left of Wi-Fi
+                    } else if has_weather {
+                        // Weather pill sits center-top directly to the left of Dock(0)
                         self.focus = FocusTarget::Weather;
                     }
-                    // In Classic mode, Left on Wi-Fi (0) stops strictly at edge!
                 } else if right {
                     self.focus = FocusTarget::Dock((cur + 1).min(dock_last));
                 } else if down {
@@ -1890,8 +1910,6 @@ impl AstryxTvApp {
                         if app_len > 0 {
                             self.focus = FocusTarget::App(0);
                         }
-                    } else if has_weather {
-                        self.focus = FocusTarget::Weather;
                     } else if has_favs {
                         self.focus = FocusTarget::Fav(0);
                     } else if app_len > 0 {
@@ -1900,16 +1918,14 @@ impl AstryxTvApp {
                 }
             }
             FocusTarget::Weather => {
-                if is_zenith {
-                    if right {
-                        self.focus = FocusTarget::Dock(0);
-                    } else if down && app_len > 0 {
-                        self.focus = FocusTarget::App(0);
-                    }
-                } else if up {
-                    self.focus = FocusTarget::Dock(dock_last);
+                if right {
+                    self.focus = FocusTarget::Dock(0);
                 } else if down {
-                    if has_favs {
+                    if is_zenith {
+                        if app_len > 0 {
+                            self.focus = FocusTarget::App(0);
+                        }
+                    } else if has_favs {
                         self.focus = FocusTarget::Fav(0);
                     } else if app_len > 0 {
                         self.focus = FocusTarget::App(0);
@@ -2781,9 +2797,9 @@ impl AstryxTvApp {
             }
             // Auto Night Dimming: crescent moon
             8 => {
-                let mut pts = Vec::new();
-                for step in 0..=12 {
-                    let ang = -0.8 + (step as f32 / 12.0) * 4.2;
+                let mut pts = Vec::with_capacity(25);
+                for step in 0..=24 {
+                    let ang = -0.8 + (step as f32 / 24.0) * 4.2;
                     pts.push(c + Vec2::new(ang.cos() * 5.0, ang.sin() * 5.0));
                 }
                 p.add(egui::Shape::line(pts, Stroke::new(1.7_f32, color)));
@@ -2842,9 +2858,9 @@ impl AstryxTvApp {
             }
             // FPS Meter: speedometer gauge arc + needle
             14 => {
-                let mut pts = Vec::with_capacity(11);
-                for step in 0..=10 {
-                    let ang = std::f32::consts::PI * 0.85 + (step as f32 / 10.0) * std::f32::consts::PI * 1.3;
+                let mut pts = Vec::with_capacity(25);
+                for step in 0..=24 {
+                    let ang = std::f32::consts::PI * 0.85 + (step as f32 / 24.0) * std::f32::consts::PI * 1.3;
                     pts.push(c + Vec2::new(ang.cos() * 5.4, ang.sin() * 5.4));
                 }
                 p.add(egui::Shape::line(pts, s));
@@ -3171,10 +3187,10 @@ impl AstryxTvApp {
                 // Wi-Fi arcs
                 painter.circle_filled(center + Vec2::new(0.0, 5.5), 1.8, color);
                 for r in [5.5, 9.5] {
-                    let mut pts = Vec::new();
-                    for step in 0..=8 {
+                    let mut pts = Vec::with_capacity(21);
+                    for step in 0..=20 {
                         let ang = -std::f32::consts::FRAC_PI_4 * 3.0
-                            + (step as f32 / 8.0) * std::f32::consts::FRAC_PI_2;
+                            + (step as f32 / 20.0) * std::f32::consts::FRAC_PI_2;
                         pts.push(center + Vec2::new(ang.cos() * r, ang.sin() * r + 5.5));
                     }
                     painter.add(egui::Shape::line(pts, s));
@@ -3546,7 +3562,7 @@ impl AstryxTvApp {
                         );
                         ui.label(
                             RichText::new(&date_str)
-                                .font(FontId::proportional(13.5))
+                                .font(FontId::proportional(10.5))
                                 .color(Color32::from_rgba_unmultiplied(230, 238, 250, 215)),
                         );
                     });
@@ -3566,7 +3582,7 @@ impl AstryxTvApp {
         let ease = 1.0 - (1.0 - expand_t).powi(3);
         let item_count = self.dock_items().len();
         let full_icons_w =
-            item_count as f32 * 34.0 + item_count.saturating_sub(1) as f32 * 6.0;
+            item_count as f32 * 38.0 + item_count.saturating_sub(1) as f32 * 4.0;
         let ap_snap = self.airplay.snapshot();
         let has_badge = self.cast_playback.active
             || ap_snap.audio_active
@@ -3606,19 +3622,33 @@ impl AstryxTvApp {
                                     Color32::from_rgb(52, 211, 153),
                                     has_badge,
                                 );
+                            } else if ease >= 0.99 {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                self.draw_dock_action_buttons(
+                                    ui,
+                                    ctx,
+                                    "dock_focus",
+                                    38.0,
+                                    15.5,
+                                    5.0,
+                                );
                             } else {
                                 let reveal_w = (full_icons_w * ease).max(1.0);
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(reveal_w, 34.0),
+                                    Vec2::new(reveal_w, 38.0),
                                     egui::Layout::left_to_right(Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        ui.set_clip_rect(
+                                            ui.max_rect()
+                                                .expand2(Vec2::new(0.0, 4.0))
+                                                .intersect(ui.clip_rect()),
+                                        );
                                         self.draw_dock_action_buttons(
                                             ui,
                                             ctx,
                                             "dock_focus",
-                                            34.0,
+                                            38.0,
                                             15.5,
                                             5.0,
                                         );
@@ -3630,108 +3660,79 @@ impl AstryxTvApp {
             });
     }
 
-    fn draw_hero_header(&mut self, ui: &mut Ui) {
-        if !self.config.show_header {
+    fn draw_center_weather_pill(&mut self, ctx: &egui::Context, y_offset: f32) {
+        if !self.config.show_header || !self.config.show_weather {
             return;
         }
         let accent = self.config.accent();
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            // Right: Interactive Weather Block (flush-right below top-right dock, while clock sits top-left)
-            if self.config.show_weather {
-                let weather_w = 294.0;
-                let gap = (ui.available_width() - weather_w).max(16.0);
-                ui.add_space(gap);
-
-                let focused =
-                    self.modal == ActiveModal::None && self.focus == FocusTarget::Weather;
-                let fill = if focused {
-                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 46)
-                } else {
-                    Color32::TRANSPARENT
-                };
-                let stroke = if focused {
-                    Stroke::new(2.0_f32, accent)
-                } else {
-                    Stroke::NONE
-                };
-
-                let frame = egui::Frame::NONE
+        let dock_fill = self.config.dock_fill();
+        let focused = self.modal == ActiveModal::None && self.focus == FocusTarget::Weather;
+        let (w_cond, w_txt) = if let Some(w) = &self.weather {
+            (
+                w.condition,
+                format!(
+                    "{} {} · H:{} L:{}",
+                    self.fmt_temp(w.temp_c),
+                    w.condition,
+                    self.fmt_temp(w.high_c),
+                    self.fmt_temp(w.low_c)
+                ),
+            )
+        } else {
+            ("Cloudy", "Weather".to_string())
+        };
+        let fill = if focused {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
+        } else {
+            dock_fill
+        };
+        let stroke = if focused {
+            Stroke::new(1.8_f32, accent)
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48))
+        };
+        let t_fx = self.start_time.elapsed().as_secs_f32();
+        let mut clicked = false;
+        egui::Area::new(egui::Id::new("center_top_weather_pill"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, y_offset))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                let resp = egui::Frame::NONE
                     .fill(fill)
                     .stroke(stroke)
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(egui::Margin::symmetric(12, 8));
-
-                let resp = frame
+                    .corner_radius(CornerRadius::same(26))
+                    .inner_margin(egui::Margin::symmetric(16, 8))
                     .show(ui, |ui| {
-                        ui.set_min_width(weather_w - 24.0);
                         ui.horizontal(|ui| {
-                            if let Some(w) = &self.weather {
-                                let t_fx = self.start_time.elapsed().as_secs_f32();
-                                let (wr, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                                Self::draw_weather_icon(ui.painter(), wr.center(), w.condition, 1.15, t_fx);
-                                ui.label(
-                                    RichText::new(self.fmt_temp(w.temp_c))
-                                        .font(FontId::proportional(38.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(w.condition)
-                                            .font(FontId::proportional(14.5))
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "H:{}  L:{}  •  Rain {}%",
-                                            self.fmt_temp(w.high_c),
-                                            self.fmt_temp(w.low_c),
-                                            w.precip_prob
-                                        ))
-                                        .font(FontId::proportional(12.0))
-                                        .color(Color32::from_rgba_unmultiplied(
-                                            222, 232, 248, 225,
-                                        )),
-                                    );
-                                    ui.label(
-                                        RichText::new("5-Day Forecast ›")
-                                            .font(FontId::proportional(12.0))
-                                            .strong()
-                                            .color(accent),
-                                    );
-                                });
-                            } else {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new("London Weather")
-                                            .font(FontId::proportional(16.0))
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                    ui.label(
-                                        RichText::new("Loading forecast...")
-                                            .font(FontId::proportional(12.0))
-                                            .color(Color32::from_rgb(195, 210, 230)),
-                                    );
-                                });
-                            }
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (wr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                            Self::draw_weather_icon(ui.painter(), wr.center(), w_cond, 0.85, t_fx);
+                            ui.label(
+                                RichText::new(&w_txt)
+                                    .font(FontId::proportional(13.5))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
                         });
                     })
                     .response
                     .interact(Sense::click());
-
                 if resp.clicked() {
-                    self.focus = FocusTarget::Weather;
-                    self.modal = ActiveModal::Weather;
-                    self.modal_focus = 0;
+                    clicked = true;
                 }
-            }
-        });
-        ui.add_space(10.0);
+            });
+        if clicked {
+            self.focus = FocusTarget::Weather;
+            self.open_modal(ActiveModal::Weather);
+        }
+    }
+
+    fn draw_hero_header(&mut self, ui: &mut Ui) {
+        if !self.config.show_header {
+            return;
+        }
+        self.draw_center_weather_pill(ui.ctx(), 14.0);
+        ui.add_space(28.0);
     }
 
     fn draw_app_tile(
@@ -7772,10 +7773,12 @@ impl AstryxTvApp {
                         }
                         (0, 8) => {
                             self.config.lightweight_mode = !self.config.lightweight_mode;
-                            let tol = if self.config.lightweight_mode { 0.6 } else { 0.2 };
+                            let tol = if self.config.lightweight_mode { 0.6 } else { 0.1 };
                             ctx.options_mut(|o| {
                                 o.tessellation_options.bezier_tolerance = tol;
                             });
+                            self.icon_textures.clear();
+                            self.icon_loading.clear();
                             self.wallpaper_tex = None;
                             self.wallpaper_loading = None;
                             self.save_config();
@@ -11361,15 +11364,17 @@ impl AstryxTvApp {
                                 );
                                 ui.label(
                                     RichText::new(&date_short)
-                                        .font(FontId::proportional(13.0))
+                                        .font(FontId::proportional(10.5))
                                         .color(Color32::from_rgba_unmultiplied(215, 226, 244, 215)),
                                 );
                             });
                         });
                 });
 
+            self.draw_center_weather_pill(ctx, 18.0);
+
             let pill_focused = self.modal == ActiveModal::None
-                && matches!(self.focus, FocusTarget::Weather | FocusTarget::Dock(_));
+                && matches!(self.focus, FocusTarget::Dock(_));
             let expand_t = ctx.animate_bool_with_time(
                 egui::Id::new("zenith_top_bar_expand"),
                 pill_focused,
@@ -11378,7 +11383,7 @@ impl AstryxTvApp {
             let ease = 1.0 - (1.0 - expand_t).powi(3);
             let item_count = self.dock_items().len();
             let full_icons_w =
-                item_count as f32 * 32.0 + item_count.saturating_sub(1) as f32 * 6.0;
+                item_count as f32 * 36.0 + item_count.saturating_sub(1) as f32 * 4.0;
             let ap_snap = self.airplay.snapshot();
             let has_badge = self.cast_playback.active
                 || ap_snap.audio_active
@@ -11407,9 +11412,9 @@ impl AstryxTvApp {
                         )
                     };
                     let bar_margin = if ease <= 0.02 {
-                        egui::Margin::symmetric(10, 6)
+                        egui::Margin::symmetric(6, 6)
                     } else {
-                        egui::Margin::symmetric(16, 8)
+                        egui::Margin::symmetric(12, 8)
                     };
                     egui::Frame::NONE
                         .fill(dock_fill)
@@ -11418,105 +11423,43 @@ impl AstryxTvApp {
                         .inner_margin(bar_margin)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-
-                                // Interactive Weather chip with sculpted 3D vector icon
-                                if self.config.show_weather {
-                                    let w_focused = self.modal == ActiveModal::None
-                                        && self.focus == FocusTarget::Weather;
-                                    let city_short = self
-                                        .config
-                                        .weather_city
-                                        .split('·')
-                                        .next()
-                                        .unwrap_or("London")
-                                        .trim();
-                                    let (w_cond, w_txt) = if let Some(w) = &self.weather {
-                                        let txt = if ease < 0.15 {
-                                            self.fmt_temp(w.temp_c)
-                                        } else {
-                                            format!(
-                                                "{} {} · {city_short} ›",
-                                                self.fmt_temp(w.temp_c),
-                                                w.condition
-                                            )
-                                        };
-                                        (w.condition, txt)
-                                    } else {
-                                        let txt = if ease < 0.15 {
-                                            "Weather".to_string()
-                                        } else {
-                                            format!("{city_short} Weather ›")
-                                        };
-                                        ("Cloudy", txt)
-                                    };
-                                    let w_fill = if w_focused {
-                                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
-                                    };
-                                    let w_stroke = if w_focused {
-                                        Stroke::new(1.8_f32, accent)
-                                    } else {
-                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
-                                    };
-                                    let t_fx = self.start_time.elapsed().as_secs_f32();
-                                    let w_resp = egui::Frame::NONE
-                                        .fill(w_fill)
-                                        .stroke(w_stroke)
-                                        .corner_radius(CornerRadius::same(14))
-                                        .inner_margin(egui::Margin::symmetric(10, 4))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                let (wr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                                                Self::draw_weather_icon(ui.painter(), wr.center(), w_cond, 0.85, t_fx);
-                                                ui.label(
-                                                    RichText::new(w_txt)
-                                                        .font(FontId::proportional(13.0))
-                                                        .strong()
-                                                        .color(Color32::WHITE),
-                                                );
-                                            });
-                                        })
-                                        .response
-                                        .interact(Sense::click());
-                                    if w_resp.clicked() {
-                                        if pill_focused {
-                                            self.focus = FocusTarget::Weather;
-                                            self.open_modal(ActiveModal::Weather);
-                                        } else {
-                                            self.focus = FocusTarget::Weather;
-                                            self.focus_changed_at = Instant::now();
-                                        }
-                                    }
-                                }
+                                ui.spacing_mut().item_spacing.x = 4.0;
 
                                 // Crisp vector quick-action icons (collapsed to ••• until highlighted)
                                 if ease <= 0.02 {
                                     self.draw_dock_collapsed_trigger(
                                         ui,
-                                        28.0,
+                                        32.0,
                                         4.0,
                                         Color32::from_rgb(52, 211, 153),
                                         has_badge,
                                     );
+                                } else if ease >= 0.99 {
+                                    self.draw_dock_action_buttons(
+                                        ui,
+                                        ctx,
+                                        "zenith_dock_focus",
+                                        36.0,
+                                        14.5,
+                                        4.5,
+                                    );
                                 } else {
-                                    if self.config.show_weather {
-                                        ui.separator();
-                                    }
                                     let reveal_w = (full_icons_w * ease).max(1.0);
                                     ui.allocate_ui_with_layout(
-                                        Vec2::new(reveal_w, 32.0),
+                                        Vec2::new(reveal_w, 36.0),
                                         egui::Layout::left_to_right(Align::Center),
                                         |ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.set_clip_rect(
+                                                ui.max_rect()
+                                                    .expand2(Vec2::new(0.0, 4.0))
+                                                    .intersect(ui.clip_rect()),
+                                            );
                                             self.draw_dock_action_buttons(
                                                 ui,
                                                 ctx,
                                                 "zenith_dock_focus",
-                                                32.0,
+                                                36.0,
                                                 14.5,
                                                 4.5,
                                             );
@@ -11870,10 +11813,7 @@ impl AstryxTvApp {
                                 if !w_line.is_empty() {
                                     ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new(format!(
-                                            "{}  ·  {}",
-                                            self.config.weather_city, w_line
-                                        ))
+                                        RichText::new(&w_line)
                                         .font(FontId::proportional(15.5))
                                         .strong()
                                         .color(accent),
@@ -11916,15 +11856,9 @@ impl AstryxTvApp {
                                     ui.add_space(8.0);
                                     ui.label(
                                         RichText::new(date_str.to_uppercase())
-                                            .font(FontId::proportional(16.0))
+                                            .font(FontId::proportional(14.0))
                                             .strong()
                                             .color(Color32::from_rgb(226, 236, 250)),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(&self.config.weather_city)
-                                            .font(FontId::proportional(14.5))
-                                            .color(Color32::from_rgb(164, 180, 206)),
                                     );
                                     if !w_line.is_empty() {
                                         ui.add_space(4.0);
@@ -12457,8 +12391,13 @@ impl eframe::App for AstryxTvApp {
                 parts.join("  ·  ")
             };
 
+            let fps_y = if self.config.show_header && self.config.show_weather {
+                70.0
+            } else {
+                18.0
+            };
             egui::Area::new(egui::Id::new("fps_meter_pill"))
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, fps_y))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| {
@@ -12504,8 +12443,17 @@ impl eframe::App for AstryxTvApp {
                 let st_a = (255.0 * fade) as u8;
                 let tx_a = (255.0 * fade) as u8;
 
+                let toast_y = if self.config.show_fps_meter
+                    && !self.fps_overlay_active
+                    && self.config.show_header
+                    && self.config.show_weather
+                {
+                    104.0
+                } else {
+                    74.0
+                };
                 egui::Area::new(egui::Id::new("toast"))
-                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 74.0))
+                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, toast_y))
                     .order(egui::Order::Tooltip)
                     .interactable(false)
                     .show(ctx, |ui| {

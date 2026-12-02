@@ -597,16 +597,44 @@ class RustLauncherActivity : NativeActivity() {
         return arr.toString()
     }
 
-    fun rustGetAppIconRgba(pkg: String): ByteArray? {
-        return try {
-            val pm = packageManager
-            val drawable: Drawable = try {
-                pm.getApplicationIcon(pkg)
+    private fun loadHighestResAppDrawable(pkg: String): Drawable? {
+        val pm = packageManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                val la = getSystemService(Context.LAUNCHER_APPS_SERVICE) as? android.content.pm.LauncherApps
+                val actInfo = la?.getActivityList(pkg, android.os.Process.myUserHandle())?.firstOrNull()
+                if (actInfo != null) {
+                    val hi = actInfo.getIcon(android.util.DisplayMetrics.DENSITY_XXXHIGH)
+                    if (hi != null) return hi
+                }
             } catch (_: Throwable) {
-                pm.getApplicationBanner(pkg) ?: return null
             }
+        }
+        try {
+            val appInfo = pm.getApplicationInfo(pkg, 0)
+            if (appInfo.icon != 0) {
+                val res = pm.getResourcesForApplication(appInfo)
+                val hi = res.getDrawableForDensity(appInfo.icon, android.util.DisplayMetrics.DENSITY_XXXHIGH, null)
+                if (hi != null) return hi
+            }
+        } catch (_: Throwable) {
+        }
+        return try {
+            pm.getApplicationIcon(pkg)
+        } catch (_: Throwable) {
+            try {
+                pm.getApplicationBanner(pkg)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
 
-            val size = 256
+    fun rustGetAppIconRgba(pkg: String, targetSize: Int): ByteArray? {
+        return try {
+            val drawable: Drawable = loadHighestResAppDrawable(pkg) ?: return null
+
+            val size = targetSize.coerceIn(128, 512)
             val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
 
@@ -641,10 +669,11 @@ class RustLauncherActivity : NativeActivity() {
                 val fl = (size - fw) / 2
                 val ft = (size - fh) / 2
 
+                val hqFlags = android.graphics.Paint.ANTI_ALIAS_FLAG or
+                    android.graphics.Paint.FILTER_BITMAP_FLAG or
+                    android.graphics.Paint.DITHER_FLAG
                 if (drawable is BitmapDrawable && drawable.bitmap != null) {
-                    val paint = android.graphics.Paint(
-                        android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
-                    )
+                    val paint = android.graphics.Paint(hqFlags)
                     tmpCanvas.drawBitmap(
                         drawable.bitmap,
                         null,
@@ -659,16 +688,15 @@ class RustLauncherActivity : NativeActivity() {
                 // Sample mid-edges so both square AND rounded-square icons (e.g. VyseTV) fill the circle cleanly
                 val mx = fl + fw / 2
                 val my = ft + fh / 2
+                val edgeInset = (size / 32).coerceAtLeast(4)
                 val opaqueEdges = listOf(
-                    android.graphics.Color.alpha(tmp.getPixel(mx, (ft + 8).coerceIn(0, size - 1))),
-                    android.graphics.Color.alpha(tmp.getPixel(mx, (ft + fh - 9).coerceIn(0, size - 1))),
-                    android.graphics.Color.alpha(tmp.getPixel((fl + 8).coerceIn(0, size - 1), my)),
-                    android.graphics.Color.alpha(tmp.getPixel((fl + fw - 9).coerceIn(0, size - 1), my)),
+                    android.graphics.Color.alpha(tmp.getPixel(mx, (ft + edgeInset).coerceIn(0, size - 1))),
+                    android.graphics.Color.alpha(tmp.getPixel(mx, (ft + fh - edgeInset - 1).coerceIn(0, size - 1))),
+                    android.graphics.Color.alpha(tmp.getPixel((fl + edgeInset).coerceIn(0, size - 1), my)),
+                    android.graphics.Color.alpha(tmp.getPixel((fl + fw - edgeInset - 1).coerceIn(0, size - 1), my)),
                 ).count { it >= 220 }
 
-                val paint = android.graphics.Paint(
-                    android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
-                )
+                val paint = android.graphics.Paint(hqFlags)
                 if (opaqueEdges >= 3) {
                     // Opaque square / rounded-square icon (TizenTube, VyseTV, Astryx TV): fill circle edge-to-edge
                     val cropScale = maxOf(size.toFloat() / fw.toFloat(), size.toFloat() / fh.toFloat()) * 1.12f

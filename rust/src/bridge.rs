@@ -193,15 +193,16 @@ pub fn get_installed_apps() -> Vec<TvAppInfo> {
     .unwrap_or_default()
 }
 
-pub fn get_app_icon_circular(pkg: &str) -> Option<ColorImage> {
+pub fn get_app_icon_circular(pkg: &str, size: usize) -> Option<ColorImage> {
+    let size = size.clamp(128, 512);
     let mut rgba_bytes = with_activity(|env, act| {
         let jpkg = env.new_string(pkg).ok()?;
         let obj = env
             .call_method(
                 act,
                 "rustGetAppIconRgba",
-                "(Ljava/lang/String;)[B",
-                &[JValue::Object(&jpkg)],
+                "(Ljava/lang/String;I)[B",
+                &[JValue::Object(&jpkg), JValue::Int(size as i32)],
             )
             .ok()?
             .l()
@@ -213,21 +214,20 @@ pub fn get_app_icon_circular(pkg: &str) -> Option<ColorImage> {
         env.convert_byte_array(arr).ok()
     })?;
 
-    const SIZE: usize = 256;
-    if rgba_bytes.len() != SIZE * SIZE * 4 {
+    if rgba_bytes.len() != size * size * 4 {
         return None;
     }
 
-    let cx = SIZE as f32 * 0.5;
-    let cy = SIZE as f32 * 0.5;
-    let r = SIZE as f32 * 0.5;
+    let cx = size as f32 * 0.5;
+    let cy = size as f32 * 0.5;
+    let r = size as f32 * 0.5;
 
     // Fast 2px anti-aliased circular alpha mask directly on raw RGBA buffer (zero PNG decode!)
-    for y in 0..SIZE {
+    for y in 0..size {
         let dy = y as f32 + 0.5 - cy;
         let dy2 = dy * dy;
-        let row = y * SIZE * 4;
-        for x in 0..SIZE {
+        let row = y * size * 4;
+        for x in 0..size {
             let dx = x as f32 + 0.5 - cx;
             let dist = (dx * dx + dy2).sqrt();
             let a_idx = row + x * 4 + 3;
@@ -240,7 +240,7 @@ pub fn get_app_icon_circular(pkg: &str) -> Option<ColorImage> {
         }
     }
 
-    Some(ColorImage::from_rgba_unmultiplied([SIZE, SIZE], &rgba_bytes))
+    Some(ColorImage::from_rgba_unmultiplied([size, size], &rgba_bytes))
 }
 
 pub fn launch_app(pkg: &str) -> bool {
