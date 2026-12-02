@@ -303,6 +303,25 @@ pub fn uninstall_app(pkg: &str) {
     });
 }
 
+pub fn force_stop_app(pkg: &str) -> String {
+    with_activity(|env, act| {
+        let jpkg = env.new_string(pkg).ok()?;
+        let val = env
+            .call_method(
+                act,
+                "rustForceStopApp",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&jpkg)],
+            )
+            .ok()?
+            .l()
+            .ok()?;
+        let s: String = env.get_string(&JString::from(val)).ok()?.into();
+        Some(s)
+    })
+    .unwrap_or_else(|| "ERR".to_string())
+}
+
 pub fn open_system_settings(section: &str) {
     let _ = with_activity(|env, act| {
         let jsec = env.new_string(section).ok()?;

@@ -758,6 +758,35 @@ class RustLauncherActivity : NativeActivity() {
         }
     }
 
+    fun rustForceStopApp(pkg: String): String {
+        if (pkg.isBlank()) return "ERR"
+        if (pkg == packageName) return "SELF"
+        return try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            try {
+                val forceStop = ActivityManager::class.java
+                    .getMethod("forceStopPackage", String::class.java)
+                forceStop.invoke(am, pkg)
+                return "FORCED"
+            } catch (_: Throwable) {
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                try {
+                    am.killBackgroundProcesses(pkg)
+                } catch (_: Throwable) {
+                }
+                rustOpenAppInfo(pkg)
+                "SETTINGS"
+            } else {
+                am.killBackgroundProcesses(pkg)
+                "KILLED"
+            }
+        } catch (_: Throwable) {
+            rustOpenAppInfo(pkg)
+            "SETTINGS"
+        }
+    }
+
     fun rustOpenSystemSettings(section: String) {
         val action = when (section) {
             "network" -> Settings.ACTION_WIFI_SETTINGS

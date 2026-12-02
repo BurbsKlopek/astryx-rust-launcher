@@ -2585,6 +2585,14 @@ impl AstryxTvApp {
                 p.circle_filled(c + Vec2::new(0.0, -2.4), 1.1, color);
                 p.line_segment([c + Vec2::new(0.0, -0.3), c + Vec2::new(0.0, 3.2)], Stroke::new(1.8_f32, color));
             }
+            "force_stop" => {
+                p.circle_stroke(c, 5.8, s);
+                p.rect_filled(
+                    Rect::from_center_size(c, Vec2::splat(4.8)),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
             "uninstall" => {
                 p.line_segment([c + Vec2::new(-5.0, -3.5), c + Vec2::new(5.0, -3.5)], s);
                 p.rect_stroke(
@@ -8538,6 +8546,7 @@ impl AstryxTvApp {
                     ("rename", "Rename App".to_string()),
                     ("hide", "Hide App".to_string()),
                     ("info", "Android App Info".to_string()),
+                    ("force_stop", "Force Stop App".to_string()),
                     ("uninstall", "Uninstall App".to_string()),
                 ];
 
@@ -8558,7 +8567,7 @@ impl AstryxTvApp {
                     ctx,
                     &format!("App Options · {app_label}"),
                     430.0,
-                    495.0,
+                    515.0,
                     |this, ui, _ctx| {
                         let accent = this.config.accent();
                         ui.label(
@@ -8576,25 +8585,34 @@ impl AstryxTvApp {
                                 for (idx, (id, label)) in actions.iter().enumerate() {
                                     let focused = this.modal_focus == idx;
                                     let is_uninstall = *id == "uninstall";
+                                    let is_force_stop = *id == "force_stop";
                                     let fill = if focused {
                                         if is_uninstall {
                                             Color32::from_rgba_unmultiplied(239, 68, 68, 95)
+                                        } else if is_force_stop {
+                                            Color32::from_rgba_unmultiplied(249, 115, 22, 92)
                                         } else {
                                             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)
                                         }
                                     } else if is_uninstall {
                                         Color32::from_rgba_unmultiplied(239, 68, 68, 22)
+                                    } else if is_force_stop {
+                                        Color32::from_rgba_unmultiplied(249, 115, 22, 22)
                                     } else {
                                         Color32::from_rgba_unmultiplied(255, 255, 255, 16)
                                     };
                                     let stroke = if focused {
                                         if is_uninstall {
                                             Stroke::new(2.0_f32, Color32::from_rgb(248, 113, 113))
+                                        } else if is_force_stop {
+                                            Stroke::new(2.0_f32, Color32::from_rgb(251, 146, 60))
                                         } else {
                                             Stroke::new(2.0_f32, accent)
                                         }
                                     } else if is_uninstall {
                                         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 70))
+                                    } else if is_force_stop {
+                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 146, 60, 70))
                                     } else {
                                         Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
                                     };
@@ -8609,6 +8627,8 @@ impl AstryxTvApp {
                                     let ic_c = Pos2::new(rect.left() + 22.0, rect.center().y);
                                     let ic_col = if is_uninstall {
                                         Color32::from_rgb(248, 113, 113)
+                                    } else if is_force_stop {
+                                        Color32::from_rgb(251, 146, 60)
                                     } else if *id == "pin" {
                                         Color32::from_rgb(250, 204, 21)
                                     } else {
@@ -8617,6 +8637,8 @@ impl AstryxTvApp {
                                     Self::draw_action_icon(p, ic_c, id, ic_col);
                                     let txt_col = if is_uninstall {
                                         Color32::from_rgb(254, 202, 202)
+                                    } else if is_force_stop {
+                                        Color32::from_rgb(254, 215, 170)
                                     } else {
                                         Color32::WHITE
                                     };
@@ -8699,6 +8721,24 @@ impl AstryxTvApp {
                         "info" => {
                             bridge::open_app_info(&pkg);
                             self.modal = ActiveModal::None;
+                        }
+                        "force_stop" => {
+                            let res = bridge::force_stop_app(&pkg);
+                            self.modal = ActiveModal::None;
+                            match res.as_str() {
+                                "FORCED" | "KILLED" => {
+                                    self.show_toast(format!("Force stopped {app_label}"));
+                                }
+                                "SETTINGS" => {
+                                    self.show_toast(format!("Select Force stop for {app_label}"));
+                                }
+                                "SELF" => {
+                                    self.show_toast("Cannot force stop active launcher");
+                                }
+                                _ => {
+                                    self.show_toast(format!("Could not stop {app_label}"));
+                                }
+                            }
                         }
                         "uninstall" => {
                             self.pending_apps_refresh = true;
