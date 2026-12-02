@@ -3540,30 +3540,52 @@ impl AstryxTvApp {
         }
     }
 
-    fn draw_top_left_clock_pill(&self, ctx: &egui::Context, y_offset: f32) {
+    fn draw_top_left_clock_pill(&mut self, ctx: &egui::Context, y_offset: f32) {
         if !self.config.show_header {
             return;
         }
+        let accent = self.config.accent();
         let dock_fill = self.config.dock_fill();
-        let time_str = self.cached_time_str.as_str();
-        let date_short = self.cached_date_short.as_str();
+        let show_weather = self.config.show_weather;
+        let weather_focused =
+            show_weather && self.modal == ActiveModal::None && self.focus == FocusTarget::Weather;
+        let time_str = self.cached_time_str.clone();
+        let date_short = self.cached_date_short.clone();
+        let (w_cond, w_txt) = if show_weather {
+            if let Some(w) = &self.weather {
+                (w.condition, format!("{} {}", self.fmt_temp(w.temp_c), w.condition))
+            } else {
+                ("Cloudy", "Weather".to_string())
+            }
+        } else {
+            ("Cloudy", String::new())
+        };
+        let fill = if weather_focused {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
+        } else {
+            dock_fill
+        };
+        let stroke = if weather_focused {
+            Stroke::new(1.8_f32, accent)
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48))
+        };
+        let t_fx = self.start_time.elapsed().as_secs_f32();
+        let mut clicked = false;
         egui::Area::new(egui::Id::new("top_left_clock_pill"))
             .anchor(Align2::LEFT_TOP, Vec2::new(28.0, y_offset))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(dock_fill)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-                    ))
+                let resp = egui::Frame::NONE
+                    .fill(fill)
+                    .stroke(stroke)
                     .corner_radius(CornerRadius::same(22))
                     .inner_margin(egui::Margin::symmetric(12, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(
-                                RichText::new(time_str)
+                                RichText::new(&time_str)
                                     .font(FontId::proportional(16.0))
                                     .strong()
                                     .color(Color32::WHITE),
@@ -3574,13 +3596,44 @@ impl AstryxTvApp {
                                     .color(Color32::from_rgba_unmultiplied(170, 186, 212, 180)),
                             );
                             ui.label(
-                                RichText::new(date_short)
+                                RichText::new(&date_short)
                                     .font(FontId::proportional(10.5))
                                     .color(Color32::from_rgba_unmultiplied(215, 226, 244, 210)),
                             );
+                            if show_weather {
+                                ui.label(
+                                    RichText::new("·")
+                                        .font(FontId::proportional(11.0))
+                                        .color(Color32::from_rgba_unmultiplied(170, 186, 212, 180)),
+                                );
+                                let (wr, _) =
+                                    ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                                Self::draw_weather_icon(
+                                    ui.painter(),
+                                    wr.center(),
+                                    w_cond,
+                                    0.72,
+                                    t_fx,
+                                );
+                                ui.label(
+                                    RichText::new(&w_txt)
+                                        .font(FontId::proportional(12.5))
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                );
+                            }
                         });
-                    });
+                    })
+                    .response
+                    .interact(if show_weather { Sense::click() } else { Sense::hover() });
+                if show_weather && resp.clicked() {
+                    clicked = true;
+                }
             });
+        if clicked {
+            self.focus = FocusTarget::Weather;
+            self.open_modal(ActiveModal::Weather);
+        }
     }
 
     fn draw_top_dock(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -3681,79 +3734,11 @@ impl AstryxTvApp {
             });
     }
 
-    fn draw_center_weather_pill(&mut self, ctx: &egui::Context, y_offset: f32) {
-        if !self.config.show_header || !self.config.show_weather {
-            return;
-        }
-        let accent = self.config.accent();
-        let dock_fill = self.config.dock_fill();
-        let focused = self.modal == ActiveModal::None && self.focus == FocusTarget::Weather;
-        let (w_cond, w_txt) = if let Some(w) = &self.weather {
-            (
-                w.condition,
-                format!(
-                    "{} {} · H:{} L:{}",
-                    self.fmt_temp(w.temp_c),
-                    w.condition,
-                    self.fmt_temp(w.high_c),
-                    self.fmt_temp(w.low_c)
-                ),
-            )
-        } else {
-            ("Cloudy", "Weather".to_string())
-        };
-        let fill = if focused {
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 72)
-        } else {
-            dock_fill
-        };
-        let stroke = if focused {
-            Stroke::new(1.8_f32, accent)
-        } else {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48))
-        };
-        let t_fx = self.start_time.elapsed().as_secs_f32();
-        let mut clicked = false;
-        egui::Area::new(egui::Id::new("center_top_weather_pill"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, y_offset))
-            .order(egui::Order::Middle)
-            .show(ctx, |ui| {
-                let resp = egui::Frame::NONE
-                    .fill(fill)
-                    .stroke(stroke)
-                    .corner_radius(CornerRadius::same(26))
-                    .inner_margin(egui::Margin::symmetric(16, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.0;
-                            let (wr, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                            Self::draw_weather_icon(ui.painter(), wr.center(), w_cond, 0.85, t_fx);
-                            ui.label(
-                                RichText::new(&w_txt)
-                                    .font(FontId::proportional(13.5))
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            );
-                        });
-                    })
-                    .response
-                    .interact(Sense::click());
-                if resp.clicked() {
-                    clicked = true;
-                }
-            });
-        if clicked {
-            self.focus = FocusTarget::Weather;
-            self.open_modal(ActiveModal::Weather);
-        }
-    }
-
     fn draw_hero_header(&mut self, ui: &mut Ui) {
         if !self.config.show_header {
             return;
         }
-        self.draw_center_weather_pill(ui.ctx(), 14.0);
-        ui.add_space(28.0);
+        ui.add_space(12.0);
     }
 
     fn draw_app_tile(
@@ -11357,11 +11342,9 @@ impl AstryxTvApp {
         let dock_fill = self.config.dock_fill();
         let screen = ctx.screen_rect();
 
-        // 1. Top-Left Date & Time Pill + Center Weather + Top-Right Quick Icons Capsule
+        // 1. Top-Left Date, Time & Weather Pill + Top-Right Quick Icons Capsule
         if self.config.show_header {
             self.draw_top_left_clock_pill(ctx, 18.0);
-
-            self.draw_center_weather_pill(ctx, 18.0);
 
             let pill_focused = self.modal == ActiveModal::None
                 && matches!(self.focus, FocusTarget::Dock(_));
@@ -11469,23 +11452,24 @@ impl AstryxTvApp {
         if let Some(idx) = focused_idx {
             let app = &visible[idx];
             let is_fav = self.config.favorites.contains(&app.package_name);
-            let sub = if is_fav {
-                format!("PINNED FAVORITE  •  {} of {}", idx + 1, visible.len())
-            } else {
-                format!("ALL APPS  •  {} of {}", idx + 1, visible.len())
-            };
             egui::Area::new(egui::Id::new("zenith_hero_title"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -178.0))
                 .order(egui::Order::Middle)
                 .show(ctx, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(&sub)
+                        if is_fav {
+                            ui.label(
+                                RichText::new(format!(
+                                    "PINNED FAVORITE  •  {} of {}",
+                                    idx + 1,
+                                    visible.len()
+                                ))
                                 .font(FontId::proportional(11.5))
                                 .strong()
                                 .color(accent),
-                        );
-                        ui.add_space(2.0);
+                            );
+                            ui.add_space(2.0);
+                        }
                         ui.label(
                             RichText::new(self.display_label(app))
                                 .font(FontId::proportional(32.0))
@@ -12102,13 +12086,6 @@ impl eframe::App for AstryxTvApp {
                         }
 
                         // All Apps Grid (no categories)
-                        ui.label(
-                            RichText::new(format!("ALL APPS  ({})", visible.len()))
-                                .font(FontId::proportional(12.5))
-                                .strong()
-                                .color(Color32::from_rgba_unmultiplied(230, 238, 250, 210)),
-                        );
-                        ui.add_space(6.0);
 
                         if visible.is_empty() {
                             ui.label(
@@ -12381,13 +12358,8 @@ impl eframe::App for AstryxTvApp {
                 parts.join("  ·  ")
             };
 
-            let fps_y = if self.config.show_header && self.config.show_weather {
-                70.0
-            } else {
-                18.0
-            };
             egui::Area::new(egui::Id::new("fps_meter_pill"))
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, fps_y))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 18.0))
                 .order(egui::Order::Tooltip)
                 .interactable(false)
                 .show(ctx, |ui| {
@@ -12433,17 +12405,8 @@ impl eframe::App for AstryxTvApp {
                 let st_a = (255.0 * fade) as u8;
                 let tx_a = (255.0 * fade) as u8;
 
-                let toast_y = if self.config.show_fps_meter
-                    && !self.fps_overlay_active
-                    && self.config.show_header
-                    && self.config.show_weather
-                {
-                    104.0
-                } else {
-                    74.0
-                };
                 egui::Area::new(egui::Id::new("toast"))
-                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, toast_y))
+                    .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 74.0))
                     .order(egui::Order::Tooltip)
                     .interactable(false)
                     .show(ctx, |ui| {

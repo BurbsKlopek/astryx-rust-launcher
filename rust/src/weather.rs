@@ -119,7 +119,9 @@ pub struct DailyItem {
 pub struct WeatherData {
     pub temp_c: i32,
     pub feels_like_c: i32,
+    #[allow(dead_code)]
     pub high_c: i32,
+    #[allow(dead_code)]
     pub low_c: i32,
     pub humidity: i32,
     pub wind_kmh: i32,
