@@ -12159,20 +12159,6 @@ impl eframe::App for AstryxTvApp {
         {
             let accent = self.config.accent();
             let ram_focused = self.modal == ActiveModal::None && self.focus == FocusTarget::RamPill;
-            let net_txt = if self.status.is_connected {
-                if self.status.network_type.is_empty() {
-                    "Online"
-                } else {
-                    &self.status.network_type
-                }
-            } else {
-                "Offline"
-            };
-            let vpn_txt = if self.status.is_vpn_active {
-                "VPN ON"
-            } else {
-                "VPN OFF"
-            };
 
             egui::Area::new(egui::Id::new("live_status_pill"))
                 .anchor(Align2::LEFT_BOTTOM, Vec2::new(24.0, -12.0))
@@ -12180,7 +12166,7 @@ impl eframe::App for AstryxTvApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        // Interactive Clear RAM Pill with microchip vector icon
+                        // Interactive Clear RAM Icon Button (microchip vector icon)
                         let pill_fill = if ram_focused {
                             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88)
                         } else {
@@ -12194,33 +12180,19 @@ impl eframe::App for AstryxTvApp {
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 36),
                             )
                         };
-                        let ram_lbl = if self.status.ram_total_mb > 0 {
-                            format!("Clear RAM · {} MB", self.status.ram_free_mb)
-                        } else {
-                            "Clear RAM".to_string()
-                        };
                         let resp = egui::Frame::NONE
                             .fill(pill_fill)
                             .stroke(pill_stroke)
                             .corner_radius(CornerRadius::same(14))
-                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .inner_margin(egui::Margin::symmetric(6, 4))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                    Self::draw_setting_icon(
-                                        ui.painter(),
-                                        ir.center(),
-                                        101,
-                                        if ram_focused { Color32::WHITE } else { accent },
-                                    );
-                                    ui.label(
-                                        RichText::new(ram_lbl)
-                                            .font(FontId::proportional(11.5))
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                });
+                                let (ir, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                Self::draw_setting_icon(
+                                    ui.painter(),
+                                    ir.center(),
+                                    101,
+                                    if ram_focused { Color32::WHITE } else { accent },
+                                );
                             })
                             .response
                             .interact(Sense::click());
@@ -12288,7 +12260,7 @@ impl eframe::App for AstryxTvApp {
                             }
                         }
 
-                        // Compact Live Network & VPN Pill (when enabled in Settings)
+                        // Compact Live Network & VPN Icon Pill (when enabled in Settings)
                         if self.config.show_status_pill {
                             egui::Frame::NONE
                                 .fill(Color32::from_rgba_unmultiplied(10, 14, 24, 155))
@@ -12297,36 +12269,36 @@ impl eframe::App for AstryxTvApp {
                                     Color32::from_rgba_unmultiplied(255, 255, 255, 26),
                                 ))
                                 .corner_radius(CornerRadius::same(14))
-                                .inner_margin(egui::Margin::symmetric(10, 4))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 7.0;
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         let net_c = if self.status.is_connected {
                                             Color32::from_rgb(52, 211, 153)
                                         } else {
                                             Color32::from_rgb(248, 113, 113)
                                         };
-                                        ui.label(
-                                            RichText::new(format!("● {net_txt}"))
-                                                .font(FontId::proportional(11.0))
-                                                .strong()
-                                                .color(net_c),
-                                        );
-                                        ui.label(
-                                            RichText::new("•")
-                                                .font(FontId::proportional(11.0))
-                                                .color(Color32::from_rgb(130, 145, 170)),
-                                        );
-                                        ui.label(
-                                            RichText::new(vpn_txt)
-                                                .font(FontId::proportional(11.0))
-                                                .strong()
-                                                .color(if self.status.is_vpn_active {
-                                                    Color32::from_rgb(52, 211, 153)
-                                                } else {
-                                                    Color32::from_rgb(248, 113, 113)
-                                                }),
-                                        );
+                                        let (net_r, _) =
+                                            ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                        Self::draw_dock_icon(ui.painter(), net_r.center(), 0, net_c);
+                                        if !self.status.is_connected {
+                                            ui.painter().line_segment(
+                                                [
+                                                    net_r.center() + Vec2::new(-6.0, 5.5),
+                                                    net_r.center() + Vec2::new(6.0, -5.5),
+                                                ],
+                                                Stroke::new(1.8_f32, net_c),
+                                            );
+                                        }
+
+                                        let vpn_c = if self.status.is_vpn_active {
+                                            Color32::from_rgb(52, 211, 153)
+                                        } else {
+                                            Color32::from_rgb(248, 113, 113)
+                                        };
+                                        let (vpn_r, _) =
+                                            ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                        Self::draw_dock_icon(ui.painter(), vpn_r.center(), 1, vpn_c);
                                     });
                                 });
                         }
@@ -12346,23 +12318,6 @@ impl eframe::App for AstryxTvApp {
             self.spawn_refresh_cast_env(ctx.clone());
             self.open_modal(ActiveModal::CastHub);
         }
-
-        // Subtle bottom-right remote control hint pill
-        egui::Area::new(egui::Id::new("hint_pill"))
-            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-24.0, -14.0))
-            .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(10, 14, 24, 150))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("OK Open  •  Hold OK / MENU Options  •  BACK Close")
-                                .font(FontId::proportional(11.0))
-                                .color(Color32::from_rgba_unmultiplied(215, 226, 242, 200)),
-                        );
-                    });
-            });
 
         // Pressing the TV remote HOME button dismisses any active modal/orb and returns cleanly to Home
         if bridge::take_home_pressed() {
