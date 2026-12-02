@@ -49,12 +49,15 @@ import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
+import android.view.Display
+import android.hardware.display.DisplayManager
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -150,11 +153,19 @@ class RustLauncherActivity : NativeActivity() {
         }
     }
 
-    private var activeRefreshRateHz: Float = 60f
+    @Volatile private var activeRefreshRateHz: Float = 60f
+    @Volatile private var maxRefreshRateHz: Float = 60f
+    @Volatile private var minRefreshRateHz: Float = 60f
+    @Volatile private var vrrSupported: Boolean = false
+    @Volatile private var vrrEnabled: Boolean = true
+    @Volatile private var activeSurface: Surface? = null
+    @Volatile private var lastVotedFrameRateHz: Float = -1f
+    private var displayListener: DisplayManager.DisplayListener? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        prefer4kHighRefreshDisplayMode()
+        applyWindowDisplayMode()
+        registerDisplayWatcher()
         enterImmersiveMode()
         registerNetworkWatcher()
         registerPackageWatcher()
@@ -198,6 +209,7 @@ class RustLauncherActivity : NativeActivity() {
             ttsEngine = null
         } catch (_: Throwable) {
         }
+        unregisterDisplayWatcher()
         unregisterPackageWatcher()
         unregisterNetworkWatcher()
         super.onDestroy()
@@ -273,58 +285,188 @@ class RustLauncherActivity : NativeActivity() {
     override fun surfaceCreated(holder: SurfaceHolder) {
         super.surfaceCreated(holder)
         notifyResumed()
-        applySurfaceFrameRate(holder)
+        activeSurface = holder.surface
+        lastVotedFrameRateHz = -1f
+        applySurfaceFrameRate(holder.surface, maxRefreshRateHz, force = true)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        activeSurface = null
+        lastVotedFrameRateHz = -1f
         notifyPaused()
         super.surfaceDestroyed(holder)
     }
 
-    private fun applySurfaceFrameRate(holder: SurfaceHolder) {
+    private fun registerDisplayWatcher() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val targetHz = activeRefreshRateHz.coerceIn(60f, 120f)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    holder.surface.setFrameRate(
-                        targetHz,
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
-                    )
-                } else {
-                    holder.surface.setFrameRate(
-                        targetHz,
-                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
-                    )
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+            val listener = object : DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) {}
+                override fun onDisplayRemoved(displayId: Int) {}
+                override fun onDisplayChanged(displayId: Int) {
+                    if (displayId == Display.DEFAULT_DISPLAY) {
+                        refreshDisplayCapabilities()
+                    }
                 }
+            }
+            dm.registerDisplayListener(listener, null)
+            displayListener = listener
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterDisplayWatcher() {
+        try {
+            val listener = displayListener ?: return
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            dm?.unregisterDisplayListener(listener)
+            displayListener = null
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun refreshDisplayCapabilities() {
+        try {
+            val d = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION") windowManager.defaultDisplay
+            } ?: return
+
+            activeRefreshRateHz = d.refreshRate.coerceIn(20f, 240f)
+            val modes = d.supportedModes
+            val activeMode = d.mode
+            val activePixels = (activeMode?.physicalWidth ?: 0) * (activeMode?.physicalHeight ?: 0)
+
+            var bestPixels = 0
+            if (modes != null) {
+                for (m in modes) {
+                    val px = m.physicalWidth * m.physicalHeight
+                    if (px > bestPixels) bestPixels = px
+                }
+            }
+            val targetPixels = if (activePixels > 0 && activePixels >= bestPixels) activePixels else bestPixels
+
+            val rates = mutableListOf<Float>()
+            var hasAltRates = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && activeMode != null) {
+                val alts = activeMode.alternativeRefreshRates
+                if (alts.isNotEmpty()) {
+                    hasAltRates = true
+                    for (r in alts) rates.add(r)
+                }
+            }
+            if (modes != null) {
+                for (m in modes) {
+                    if (m.physicalWidth * m.physicalHeight == targetPixels || targetPixels == 0) {
+                        rates.add(m.refreshRate)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && m.alternativeRefreshRates.isNotEmpty()) {
+                            hasAltRates = true
+                            for (r in m.alternativeRefreshRates) rates.add(r)
+                        }
+                    }
+                }
+            }
+            if (rates.isEmpty()) {
+                rates.add(activeRefreshRateHz)
+            }
+
+            val maxHz = (rates.maxOrNull() ?: activeRefreshRateHz).coerceIn(24f, 240f)
+            val minHz = (rates.minOrNull() ?: activeRefreshRateHz).coerceIn(20f, maxHz)
+            maxRefreshRateHz = maxHz
+            minRefreshRateHz = minHz
+
+            var arrSupported = false
+            try {
+                val m = Display::class.java.methods.firstOrNull {
+                    it.name == "hasArrSupport" && it.parameterCount == 0
+                }
+                if (m != null) {
+                    arrSupported = (m.invoke(d) as? Boolean) == true
+                }
+            } catch (_: Throwable) {
+            }
+
+            val distinctRounded = rates.map { it.roundToInt() }.toSet().size
+            vrrSupported = arrSupported || hasAltRates || distinctRounded > 1
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface?, targetHz: Float, force: Boolean = false) {
+        try {
+            if (surface == null || !surface.isValid || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                return
+            }
+            val vote = if (!vrrEnabled) {
+                maxRefreshRateHz.coerceIn(60f, 240f)
+            } else if (targetHz <= 0.5f) {
+                0f
+            } else {
+                targetHz.coerceIn(20f, maxRefreshRateHz.coerceAtLeast(60f))
+            }
+            if (!force && lastVotedFrameRateHz >= 0f && abs(vote - lastVotedFrameRateHz) < 0.75f && (vote == 0f) == (lastVotedFrameRateHz == 0f)) {
+                return
+            }
+            lastVotedFrameRateHz = vote
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                surface.setFrameRate(
+                    vote,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS
+                )
+            } else {
+                surface.setFrameRate(
+                    vote,
+                    Surface.FRAME_RATE_COMPATIBILITY_DEFAULT
+                )
             }
         } catch (_: Throwable) {
         }
     }
 
-    private fun prefer4kHighRefreshDisplayMode() {
+    private fun applyWindowDisplayMode() {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
             }
-            val d = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else @Suppress("DEPRECATION") windowManager.defaultDisplay
-            val modes = d?.supportedModes
-            // Prefer highest resolution (4K), breaking ties with highest refresh rate up to 120Hz
-            val best = modes
-                ?.filter { it.refreshRate <= 121f }
-                ?.maxWithOrNull(compareBy<android.view.Display.Mode>({ it.physicalWidth * it.physicalHeight }, { it.refreshRate }))
-                ?: modes?.maxWithOrNull(compareBy<android.view.Display.Mode>({ it.physicalWidth * it.physicalHeight }, { it.refreshRate }))
-            if (best != null) {
-                activeRefreshRateHz = best.refreshRate.coerceIn(60f, 120f)
-                val lp = window.attributes
-                lp.preferredDisplayModeId = best.modeId
-                lp.preferredRefreshRate = activeRefreshRateHz
+            refreshDisplayCapabilities()
+            val lp = window.attributes
+            if (vrrEnabled) {
+                // Allow SurfaceFlinger seamless VRR / ARR transitions instead of locking a single mode
+                lp.preferredDisplayModeId = 0
+                lp.preferredRefreshRate = 0f
                 window.attributes = lp
-            } else if (d != null) {
-                activeRefreshRateHz = d.refreshRate.coerceIn(60f, 120f)
-                val lp = window.attributes
-                lp.preferredRefreshRate = activeRefreshRateHz
-                window.attributes = lp
+                if (Build.VERSION.SDK_INT >= 35) {
+                    try {
+                        android.view.Window::class.java
+                            .getMethod("setFrameRateBoostOnTouchEnabled", Boolean::class.javaPrimitiveType)
+                            .invoke(window, true)
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                val d = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    display
+                } else {
+                    @Suppress("DEPRECATION") windowManager.defaultDisplay
+                }
+                val modes = d?.supportedModes
+                val best = modes
+                    ?.filter { it.refreshRate <= 240f }
+                    ?.maxWithOrNull(compareBy<Display.Mode>({ it.physicalWidth * it.physicalHeight }, { it.refreshRate }))
+                    ?: modes?.maxWithOrNull(compareBy<Display.Mode>({ it.physicalWidth * it.physicalHeight }, { it.refreshRate }))
+                if (best != null) {
+                    val fixedHz = best.refreshRate.coerceIn(24f, 240f)
+                    activeRefreshRateHz = fixedHz
+                    lp.preferredDisplayModeId = best.modeId
+                    lp.preferredRefreshRate = fixedHz
+                    window.attributes = lp
+                } else {
+                    lp.preferredDisplayModeId = 0
+                    lp.preferredRefreshRate = maxRefreshRateHz.coerceIn(24f, 240f)
+                    window.attributes = lp
+                }
             }
         } catch (_: Throwable) {
         }
@@ -332,6 +474,26 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustGetRefreshRate(): Float {
         return activeRefreshRateHz
+    }
+
+    fun rustGetMaxRefreshRate(): Float {
+        return maxRefreshRateHz
+    }
+
+    fun rustIsVrrSupported(): Boolean {
+        return vrrSupported
+    }
+
+    fun rustSetVrrEnabled(enabled: Boolean) {
+        vrrEnabled = enabled
+        runOnUiThread {
+            applyWindowDisplayMode()
+            applySurfaceFrameRate(activeSurface, if (enabled) 0f else maxRefreshRateHz, force = true)
+        }
+    }
+
+    fun rustSetTargetFrameRate(fps: Float) {
+        applySurfaceFrameRate(activeSurface, fps, force = false)
     }
 
     fun rustSetFpsOverlay(enabled: Boolean, flags: Int): String {

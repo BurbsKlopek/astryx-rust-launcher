@@ -172,6 +172,18 @@ pub struct AstryxTvApp {
     // Internal OTA Updater
     app_version: String,
     display_hz: f32,
+    max_display_hz: f32,
+    vrr_supported: bool,
+    frame_time_ms_ema: f32,
+    cpu_time_ms_ema: f32,
+    last_frame_start: Instant,
+    last_frame_was_paced_anim: bool,
+    adaptive_bg_fps: f32,
+    adaptive_bg_tier: u8,
+    last_tier_change_at: Instant,
+    last_vrr_vote_hz: f32,
+    last_vrr_vote_at: Instant,
+    last_hz_poll: Instant,
     fps_frame_count: u32,
     fps_window_start: Instant,
     fps_current: f32,
@@ -293,6 +305,10 @@ impl AstryxTvApp {
                 o.tessellation_options.bezier_tolerance = 0.6;
             });
         }
+        bridge::set_vrr_enabled(config.allow_vrr);
+        let display_hz = bridge::get_refresh_rate();
+        let max_display_hz = bridge::get_max_refresh_rate().max(display_hz);
+        let vrr_supported = bridge::is_vrr_supported();
 
         let mut app = Self {
             config,
@@ -332,10 +348,22 @@ impl AstryxTvApp {
             cast_env: CastEnvironmentInfo::default(),
             cast_playback: CastPlaybackSnapshot::default(),
             app_version: bridge::get_app_version(),
-            display_hz: bridge::get_refresh_rate(),
+            display_hz,
+            max_display_hz,
+            vrr_supported,
+            frame_time_ms_ema: 1000.0 / display_hz.max(60.0),
+            cpu_time_ms_ema: 4.0,
+            last_frame_start: now,
+            last_frame_was_paced_anim: false,
+            adaptive_bg_fps: 60.0_f32.min(max_display_hz),
+            adaptive_bg_tier: 0,
+            last_tier_change_at: now - Duration::from_secs(5),
+            last_vrr_vote_hz: -1.0,
+            last_vrr_vote_at: now - Duration::from_secs(5),
+            last_hz_poll: now,
             fps_frame_count: 0,
             fps_window_start: now,
-            fps_current: 60.0,
+            fps_current: display_hz,
             fps_overlay_active: false,
             updater_state: UpdaterState::Idle,
             focus: FocusTarget::App(0),
@@ -613,6 +641,16 @@ impl AstryxTvApp {
         self.gemini_web_last_id = None;
         self.pending_custom_wallpaper = None;
         self.save_config();
+        let tol = if self.config.lightweight_mode { 0.6 } else { 0.2 };
+        ctx.options_mut(|o| {
+            o.tessellation_options.bezier_tolerance = tol;
+        });
+        bridge::set_vrr_enabled(self.config.allow_vrr);
+        self.adaptive_bg_tier = 0;
+        self.last_vrr_vote_hz = -1.0;
+        self.display_hz = bridge::get_refresh_rate();
+        self.max_display_hz = bridge::get_max_refresh_rate().max(self.display_hz);
+        self.vrr_supported = bridge::is_vrr_supported();
         let ov_res = bridge::set_fps_overlay(self.config.show_fps_meter, self.config.overlay_flags());
         self.fps_overlay_active = ov_res == "ON";
         self.spawn_load_weather(ctx.clone());
@@ -2014,8 +2052,6 @@ impl AstryxTvApp {
                         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), a),
                     ),
                 );
-                // Native VSync pacing (60fps on 60Hz / 120fps on 120Hz displays)
-                ctx.request_repaint();
             }
             FocusAnimStyle::MagneticWave | FocusAnimStyle::Minimal => {}
         }
@@ -2038,7 +2074,7 @@ impl AstryxTvApp {
 
     fn draw_resting_focus_overlay(
         &self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         p: &egui::Painter,
         center: Pos2,
         radius: f32,
@@ -2097,11 +2133,9 @@ impl AstryxTvApp {
                 Stroke::new(1.6_f32 * focus_t, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
             );
         }
-
-        ctx.request_repaint();
     }
 
-    fn draw_background(&self, ctx: &egui::Context, rect: Rect) {
+    fn draw_background(&self, ctx: &egui::Context, rect: Rect) -> bool {
         let painter = ctx.layer_painter(egui::LayerId::background());
         let scene = self.active_scene();
 
@@ -2178,9 +2212,6 @@ impl AstryxTvApp {
                     painter.circle_filled(Pos2::new(x, y), 110.0, col);
                 }
             }
-            if motion {
-                ctx.request_repaint();
-            }
         } else if scene == WeatherScene::LiquidMesh {
             // Procedural GPU Liquid Gradient Mesh synced with active theme accent
             let acc = self.config.accent();
@@ -2199,9 +2230,6 @@ impl AstryxTvApp {
                     r * 0.55,
                     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a.saturating_add(16)),
                 );
-            }
-            if motion {
-                ctx.request_repaint();
             }
         } else if scene == WeatherScene::DeepSpace {
             // Procedural GPU Deep Space Nebula + multi-depth twinkling starfield
@@ -2227,9 +2255,6 @@ impl AstryxTvApp {
                     r,
                     Color32::from_rgba_unmultiplied(235, 244, 255, a),
                 );
-            }
-            if motion {
-                ctx.request_repaint();
             }
         } else {
             // Fallback atmospheric gradient while wallpaper downloads
@@ -2329,13 +2354,184 @@ impl AstryxTvApp {
             }
         }
 
-        if need_continuous_repaint {
+        need_continuous_repaint
+    }
+
+    fn snap_cadence_fps(&self, desired: f32) -> f32 {
+        let max_hz = self.max_display_hz.max(24.0);
+        if self.config.allow_vrr && self.vrr_supported {
+            const VRR_STEPS: [f32; 8] = [24.0, 30.0, 40.0, 48.0, 60.0, 90.0, 120.0, 144.0];
+            let capped = desired.min(max_hz);
+            let mut best = 24.0_f32.min(max_hz);
+            for step in VRR_STEPS {
+                if step <= max_hz + 0.5 && step <= capped + 0.5 {
+                    best = step;
+                }
+            }
+            best.min(max_hz).max(20.0)
+        } else {
+            let mut best = max_hz;
+            let mut found_floor = max_hz;
+            for d in 1u32..=6 {
+                let cand = max_hz / d as f32;
+                if cand >= 19.5 {
+                    found_floor = cand;
+                    if cand <= desired * 1.05 {
+                        best = cand;
+                        break;
+                    }
+                }
+            }
+            best.max(found_floor.min(20.0)).min(max_hz)
+        }
+    }
+
+    fn compute_optimal_bg_fps(&self, resting_focus_anim: bool) -> f32 {
+        let max_hz = self.max_display_hz.max(60.0);
+        if !self.config.auto_bg_fps {
+            return max_hz;
+        }
+        let vrr = self.config.allow_vrr && self.vrr_supported;
+        let tier = self.adaptive_bg_tier.min(2) as usize;
+        let mut scene = self.active_scene();
+        if matches!(scene, WeatherScene::LiveUkSat | WeatherScene::CustomLocal)
+            && self.config.weather_fx_overlay
+        {
+            if let Some(w) = &self.weather {
+                if matches!(
+                    w.scene,
+                    WeatherScene::Rain
+                        | WeatherScene::Storm
+                        | WeatherScene::Snow
+                        | WeatherScene::Fog
+                        | WeatherScene::Cloudy
+                        | WeatherScene::Golden
+                        | WeatherScene::ClearDay
+                        | WeatherScene::ClearNight
+                ) {
+                    scene = w.scene;
+                }
+            }
+        }
+        let mut desired = match scene {
+            WeatherScene::Rain | WeatherScene::Storm | WeatherScene::Snow => {
+                [max_hz.min(120.0), if vrr { 48.0 } else { 60.0 }, 30.0][tier]
+            }
+            WeatherScene::AuroraBorealis | WeatherScene::LiquidMesh => {
+                [60.0, 40.0, 30.0][tier]
+            }
+            WeatherScene::DeepSpace
+            | WeatherScene::ClearNight
+            | WeatherScene::Cloudy
+            | WeatherScene::Fog
+            | WeatherScene::ClearDay
+            | WeatherScene::Golden => {
+                [if vrr { 40.0 } else { 30.0 }, 30.0, 24.0][tier]
+            }
+            WeatherScene::LiveUkSat | WeatherScene::LiveEarth | WeatherScene::CustomLocal => {
+                [30.0, 24.0, 24.0][tier]
+            }
+            _ => [30.0, 24.0, 24.0][tier],
+        };
+        if resting_focus_anim {
+            let floor = if tier >= 2 {
+                24.0
+            } else if vrr && tier == 0 {
+                40.0
+            } else {
+                30.0
+            };
+            desired = desired.max(floor);
+        }
+        self.snap_cadence_fps(desired)
+    }
+
+    fn apply_frame_pacing(
+        &mut self,
+        ctx: &egui::Context,
+        frame_start: Instant,
+        wants_high_fps: bool,
+        wants_bg_anim: bool,
+        ambient_mode: bool,
+    ) {
+        let cpu_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
+        self.cpu_time_ms_ema = self.cpu_time_ms_ema * 0.85 + cpu_ms * 0.15;
+
+        self.fps_frame_count = self.fps_frame_count.saturating_add(1);
+        let win_s = self.fps_window_start.elapsed().as_secs_f32();
+        if win_s >= 0.45 {
+            self.fps_current = (self.fps_frame_count as f32 / win_s).clamp(1.0, 240.0);
+            self.fps_frame_count = 0;
+            self.fps_window_start = Instant::now();
+        }
+
+        if self.last_hz_poll.elapsed() >= Duration::from_secs(1) {
+            self.display_hz = bridge::get_refresh_rate();
+            self.last_hz_poll = Instant::now();
+        }
+
+        if self.config.auto_bg_fps && wants_bg_anim && !wants_high_fps && !ambient_mode {
+            let budget_ms = 1000.0 / self.adaptive_bg_fps.max(20.0);
+            if self.frame_time_ms_ema > budget_ms * 1.18
+                && self.adaptive_bg_tier < 2
+                && self.last_tier_change_at.elapsed() >= Duration::from_millis(1500)
+            {
+                self.adaptive_bg_tier += 1;
+                self.last_tier_change_at = Instant::now();
+            } else if self.adaptive_bg_tier > 0
+                && self.cpu_time_ms_ema < budget_ms * 0.45
+                && self.frame_time_ms_ema <= budget_ms * 1.08
+                && self.last_tier_change_at.elapsed() >= Duration::from_secs(4)
+            {
+                self.adaptive_bg_tier -= 1;
+                self.last_tier_change_at = Instant::now();
+            }
+        }
+
+        let target_fps = if ambient_mode {
+            0.0
+        } else if wants_high_fps {
+            self.max_display_hz.max(60.0)
+        } else if wants_bg_anim {
+            self.adaptive_bg_fps
+        } else {
+            0.0
+        };
+
+        if self.config.allow_vrr {
+            let ramp_up = target_fps > self.last_vrr_vote_hz + 1.0;
+            let step_down = (target_fps < self.last_vrr_vote_hz - 1.0 || (target_fps == 0.0 && self.last_vrr_vote_hz > 0.0))
+                && (ambient_mode || self.last_vrr_vote_at.elapsed() >= Duration::from_millis(1500));
+            if self.last_vrr_vote_hz < 0.0 || ramp_up || step_down {
+                bridge::set_target_frame_rate(target_fps);
+                self.last_vrr_vote_hz = target_fps;
+                self.last_vrr_vote_at = Instant::now();
+            }
+        }
+
+        if ambient_mode {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if target_fps >= self.max_display_hz.max(60.0) - 1.5 {
             ctx.request_repaint();
+        } else if target_fps >= 1.0 {
+            let period_ms = (1000.0 / target_fps).round() as u64;
+            let elapsed_ms = frame_start.elapsed().as_millis() as u64;
+            let wait_ms = period_ms.saturating_sub(elapsed_ms).max(4);
+            ctx.request_repaint_after(Duration::from_millis(wait_ms));
         } else {
             let subsec_ms = Local::now().timestamp_subsec_millis().min(999) as u64;
-            let wait_ms = (1000 - subsec_ms).max(16);
+            let mut wait_ms = (1000 - subsec_ms).max(16);
+            if self.toast.is_some() {
+                wait_ms = wait_ms.min(250);
+            }
+            if self.startup_pending {
+                wait_ms = wait_ms.min(200);
+            }
             ctx.request_repaint_after(Duration::from_millis(wait_ms));
         }
+
+        self.last_frame_was_paced_anim = target_fps >= 1.0;
+        self.last_frame_start = frame_start;
     }
 
     fn draw_weather_icon(p: &egui::Painter, c: Pos2, condition: &str, scale: f32, t: f32) {
@@ -4202,7 +4398,15 @@ impl AstryxTvApp {
                 p.text(
                     hud.center(),
                     Align2::CENTER_CENTER,
-                    format!("{:.0} FPS", self.display_hz.max(60.0)),
+                    format!(
+                        "{:.0}Hz{}",
+                        self.display_hz,
+                        if self.config.allow_vrr && self.vrr_supported {
+                            " VRR"
+                        } else {
+                            ""
+                        }
+                    ),
                     FontId::proportional(8.0),
                     Color32::from_rgb(52, 211, 153),
                 );
@@ -4390,8 +4594,15 @@ impl AstryxTvApp {
                 Pos2::new(rect.left() + pad, rect.top() + 20.0),
                 Align2::LEFT_CENTER,
                 format!(
-                    "{} · Android {} · {:.0}Hz",
-                    self.status.device_model, self.status.android_version, self.display_hz
+                    "{} · Android {} · {:.0}Hz{}",
+                    self.status.device_model,
+                    self.status.android_version,
+                    self.display_hz,
+                    if self.config.allow_vrr && self.vrr_supported {
+                        " VRR"
+                    } else {
+                        ""
+                    }
                 ),
                 FontId::proportional(11.5),
                 Color32::WHITE,
@@ -5817,7 +6028,7 @@ impl AstryxTvApp {
                 let has_key = !self.config.gemini_api_key.trim().is_empty();
 
                 let rows: Vec<SettingRow> = match tab {
-                    // Tab 0: Appearance (9 items)
+                    // Tab 0: Appearance (11 items)
                     0 => vec![
                         SettingRow {
                             label: "Theme & Glass",
@@ -5894,6 +6105,36 @@ impl AstryxTvApp {
                             val: if self.config.lightweight_mode { "ON" } else { "OFF" }.to_string(),
                             is_on: self.config.lightweight_mode,
                             icon_id: 14,
+                            kind: 0,
+                        },
+                        SettingRow {
+                            label: "Allow VRR (Adaptive Refresh)",
+                            desc: if self.vrr_supported {
+                                "Seamless variable refresh rate supported: steps display Hz cleanly between idle, scenes, and 120Hz motion."
+                            } else {
+                                "Allow seamless Android adaptive refresh voting when supported by TV panel & HDMI input."
+                            },
+                            val: if !self.config.allow_vrr {
+                                "OFF".to_string()
+                            } else if self.vrr_supported {
+                                format!("ON · {:.0}Hz", self.display_hz)
+                            } else {
+                                "ON".to_string()
+                            },
+                            is_on: self.config.allow_vrr,
+                            icon_id: 14,
+                            kind: 0,
+                        },
+                        SettingRow {
+                            label: "Auto Background Frame Rate",
+                            desc: "Automatically tune backdrop & weather FX FPS to the optimal cadence for scene motion and GPU headroom.",
+                            val: if self.config.auto_bg_fps {
+                                format!("AUTO · {:.0} FPS", self.adaptive_bg_fps)
+                            } else {
+                                format!("MAX {:.0}Hz", self.max_display_hz)
+                            },
+                            is_on: self.config.auto_bg_fps,
+                            icon_id: 202,
                             kind: 0,
                         },
                     ],
@@ -7427,6 +7668,35 @@ impl AstryxTvApp {
                                 "Lightweight Mode ON (low CPU/VRAM)"
                             } else {
                                 "Full 4K Quality Mode ON"
+                            });
+                        }
+                        (0, 9) => {
+                            self.config.allow_vrr = !self.config.allow_vrr;
+                            bridge::set_vrr_enabled(self.config.allow_vrr);
+                            self.last_vrr_vote_hz = -1.0;
+                            self.display_hz = bridge::get_refresh_rate();
+                            self.max_display_hz = bridge::get_max_refresh_rate().max(self.display_hz);
+                            self.vrr_supported = bridge::is_vrr_supported();
+                            self.save_config();
+                            self.show_toast(if self.config.allow_vrr {
+                                if self.vrr_supported {
+                                    "VRR Adaptive Refresh Enabled"
+                                } else {
+                                    "VRR Enabled (Panel reports fixed Hz)"
+                                }
+                            } else {
+                                "Fixed Max Refresh Rate Locked"
+                            });
+                        }
+                        (0, 10) => {
+                            self.config.auto_bg_fps = !self.config.auto_bg_fps;
+                            self.adaptive_bg_tier = 0;
+                            self.last_tier_change_at = Instant::now();
+                            self.save_config();
+                            self.show_toast(if self.config.auto_bg_fps {
+                                "Auto Background Frame Rate ON"
+                            } else {
+                                "Background Frame Rate: Max Panel Hz"
                             });
                         }
                         // Tab 1: Weather & HUD
@@ -11619,6 +11889,16 @@ impl eframe::App for AstryxTvApp {
         if bridge::is_paused() {
             return;
         }
+        let frame_start = Instant::now();
+        if self.last_frame_was_paced_anim {
+            let dt_ms = frame_start
+                .saturating_duration_since(self.last_frame_start)
+                .as_secs_f32()
+                * 1000.0;
+            if (2.0..=150.0).contains(&dt_ms) {
+                self.frame_time_ms_ema = self.frame_time_ms_ema * 0.85 + dt_ms * 0.15;
+            }
+        }
         self.drain_messages(ctx);
 
         // Instant refresh when any app is installed, updated, or uninstalled
@@ -11651,7 +11931,7 @@ impl eframe::App for AstryxTvApp {
 
         self.update_clock_cache();
         let screen = ctx.screen_rect();
-        self.draw_background(ctx, screen);
+        let bg_needs_anim = self.draw_background(ctx, screen);
 
         // Execute configured Startup Option (chosen app / last app / TV HDMI input) with cancel-on-BACK
         if self.startup_pending {
@@ -11696,6 +11976,7 @@ impl eframe::App for AstryxTvApp {
             self.last_input_at = Instant::now();
             if self.ambient_active {
                 self.ambient_active = false;
+                self.apply_frame_pacing(ctx, frame_start, true, false, false);
                 return;
             }
         } else if !self.ambient_active
@@ -11709,7 +11990,7 @@ impl eframe::App for AstryxTvApp {
         // Ambient Clock Screensaver Mode (static centered display with selectable style)
         if self.ambient_active {
             self.draw_ambient_screensaver(ctx);
-            ctx.request_repaint_after(Duration::from_millis(500));
+            self.apply_frame_pacing(ctx, frame_start, false, false, true);
             return;
         }
 
@@ -12062,21 +12343,17 @@ impl eframe::App for AstryxTvApp {
 
         // In-launcher FPS Meter Pill fallback (only shown if system-wide overlay isn't active yet)
         if self.config.show_fps_meter && !self.fps_overlay_active && self.config.overlay_flags() != 0 {
-            self.fps_frame_count = self.fps_frame_count.saturating_add(1);
-            let win_s = self.fps_window_start.elapsed().as_secs_f32();
-            if win_s >= 0.45 {
-                self.fps_current = (self.fps_frame_count as f32 / win_s).clamp(1.0, 240.0);
-                self.fps_frame_count = 0;
-                self.fps_window_start = Instant::now();
-            }
-            ctx.request_repaint();
-
             let fps_val = self.fps_current.round() as u32;
+            let target_cmp = if bg_needs_anim && self.config.auto_bg_fps {
+                self.adaptive_bg_fps.min(self.display_hz)
+            } else {
+                self.display_hz
+            };
             let dot_c = if !self.config.overlay_show_fps {
                 Color32::from_rgb(56, 189, 248)
-            } else if self.fps_current >= (self.display_hz - 5.0).max(52.0) {
+            } else if self.fps_current >= (target_cmp - 4.0).max(20.0) {
                 Color32::from_rgb(52, 211, 153)
-            } else if self.fps_current >= 35.0 {
+            } else if self.fps_current >= 20.0 {
                 Color32::from_rgb(251, 191, 36)
             } else {
                 Color32::from_rgb(248, 113, 113)
@@ -12087,7 +12364,15 @@ impl eframe::App for AstryxTvApp {
                 parts.push(format!("{fps_val} FPS"));
             }
             if self.config.overlay_show_hz {
-                parts.push(format!("{:.0}Hz", self.display_hz));
+                parts.push(format!(
+                    "{:.0}Hz{}",
+                    self.display_hz,
+                    if self.config.allow_vrr && self.vrr_supported {
+                        " VRR"
+                    } else {
+                        ""
+                    }
+                ));
             }
             if self.config.overlay_show_ram {
                 parts.push(format!("RAM {} MB", self.status.ram_free_mb));
@@ -12141,11 +12426,6 @@ impl eframe::App for AstryxTvApp {
                 } else {
                     1.0
                 };
-                if fade < 1.0 {
-                    ctx.request_repaint();
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(250));
-                }
                 let bg_a = (232.0 * fade) as u8;
                 let st_a = (255.0 * fade) as u8;
                 let tx_a = (255.0 * fade) as u8;
@@ -12196,5 +12476,32 @@ impl eframe::App for AstryxTvApp {
                 self.toast = None;
             }
         }
+
+        let resting_focus_anim = self.modal == ActiveModal::None
+            && !self.config.lightweight_mode
+            && self.config.focus_anim != FocusAnimStyle::Minimal
+            && matches!(self.focus, FocusTarget::App(_));
+        self.adaptive_bg_fps = self.compute_optimal_bg_fps(resting_focus_anim);
+        let toast_fading = self
+            .toast
+            .as_ref()
+            .map(|(_, at)| at.elapsed().as_secs_f32() > 2.6)
+            .unwrap_or(false);
+        let had_ui_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
+        let wants_high_fps = had_ui_input
+            || self.focus_changed
+            || self.focus_changed_at.elapsed() < Duration::from_millis(420)
+            || (self.modal != ActiveModal::None
+                && self.modal_opened_at.elapsed() < Duration::from_millis(180))
+            || self.gemini_listening
+            || self.gemini_busy
+            || toast_fading;
+        self.apply_frame_pacing(
+            ctx,
+            frame_start,
+            wants_high_fps,
+            bg_needs_anim || resting_focus_anim,
+            false,
+        );
     }
 }

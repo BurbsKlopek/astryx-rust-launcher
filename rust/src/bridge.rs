@@ -415,8 +415,55 @@ pub fn get_refresh_rate() -> f32 {
             .f()
             .ok()
     })
-    .filter(|hz| *hz >= 50.0 && *hz <= 240.0)
+    .filter(|hz| *hz >= 20.0 && *hz <= 240.0)
     .unwrap_or(60.0)
+}
+
+pub fn get_max_refresh_rate() -> f32 {
+    with_activity(|env, act| {
+        env.call_method(act, "rustGetMaxRefreshRate", "()F", &[])
+            .ok()?
+            .f()
+            .ok()
+    })
+    .filter(|hz| *hz >= 24.0 && *hz <= 240.0)
+    .unwrap_or(60.0)
+}
+
+pub fn is_vrr_supported() -> bool {
+    with_activity(|env, act| {
+        env.call_method(act, "rustIsVrrSupported", "()Z", &[])
+            .ok()?
+            .z()
+            .ok()
+    })
+    .unwrap_or(false)
+}
+
+pub fn set_vrr_enabled(enabled: bool) {
+    with_activity(|env, act| {
+        env.call_method(
+            act,
+            "rustSetVrrEnabled",
+            "(Z)V",
+            &[JValue::Bool(u8::from(enabled))],
+        )
+        .ok()?;
+        Some(())
+    });
+}
+
+pub fn set_target_frame_rate(fps: f32) {
+    with_activity(|env, act| {
+        env.call_method(
+            act,
+            "rustSetTargetFrameRate",
+            "(F)V",
+            &[JValue::Float(fps)],
+        )
+        .ok()?;
+        Some(())
+    });
 }
 
 pub fn set_fps_overlay(enabled: bool, flags: i32) -> String {

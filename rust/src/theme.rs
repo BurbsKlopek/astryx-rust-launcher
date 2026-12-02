@@ -400,6 +400,10 @@ pub struct LauncherConfig {
     pub startup_delay_secs: u8,
     #[serde(default)]
     pub lightweight_mode: bool,
+    #[serde(default = "default_true")]
+    pub allow_vrr: bool,
+    #[serde(default = "default_true")]
+    pub auto_bg_fps: bool,
     pub icon_size: IconSize,
     pub sort_order: SortOrder,
     pub show_header: bool,
@@ -470,6 +474,8 @@ impl Default for LauncherConfig {
             startup_app_pkg: String::new(),
             startup_delay_secs: default_startup_delay(),
             lightweight_mode: false,
+            allow_vrr: true,
+            auto_bg_fps: true,
             icon_size: IconSize::Standard,
             sort_order: SortOrder::Alpha,
             show_header: true,
