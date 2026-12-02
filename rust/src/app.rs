@@ -3540,34 +3540,55 @@ impl AstryxTvApp {
         }
     }
 
+    fn draw_top_left_clock_pill(&self, ctx: &egui::Context, y_offset: f32) {
+        if !self.config.show_header {
+            return;
+        }
+        let dock_fill = self.config.dock_fill();
+        let time_str = self.cached_time_str.as_str();
+        let date_short = self.cached_date_short.as_str();
+        egui::Area::new(egui::Id::new("top_left_clock_pill"))
+            .anchor(Align2::LEFT_TOP, Vec2::new(28.0, y_offset))
+            .order(egui::Order::Middle)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(dock_fill)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                    ))
+                    .corner_radius(CornerRadius::same(22))
+                    .inner_margin(egui::Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(time_str)
+                                    .font(FontId::proportional(16.0))
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(
+                                RichText::new("·")
+                                    .font(FontId::proportional(11.0))
+                                    .color(Color32::from_rgba_unmultiplied(170, 186, 212, 180)),
+                            );
+                            ui.label(
+                                RichText::new(date_short)
+                                    .font(FontId::proportional(10.5))
+                                    .color(Color32::from_rgba_unmultiplied(215, 226, 244, 210)),
+                            );
+                        });
+                    });
+            });
+    }
+
     fn draw_top_dock(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let accent = self.config.accent();
         let dock_fill = self.config.dock_fill();
 
-        // Top-left: Bold UK Clock & Date anchored cleanly in the top-left corner
-        if self.config.show_header {
-            let time_str = self.cached_time_str.clone();
-            let date_str = self.cached_date_str.clone();
-            egui::Area::new(egui::Id::new("classic_top_clock"))
-                .anchor(Align2::LEFT_TOP, Vec2::new(28.0, 14.0))
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(
-                            RichText::new(&time_str)
-                                .font(FontId::proportional(40.0))
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new(&date_str)
-                                .font(FontId::proportional(10.5))
-                                .color(Color32::from_rgba_unmultiplied(230, 238, 250, 215)),
-                        );
-                    });
-                });
-        }
+        // Top-left: Compact Time & Date pill anchored cleanly in the top-left corner
+        self.draw_top_left_clock_pill(ctx, 14.0);
 
         // Reserve top space below the top-right dock pill
         ui.add_space(44.0);
@@ -11336,40 +11357,9 @@ impl AstryxTvApp {
         let dock_fill = self.config.dock_fill();
         let screen = ctx.screen_rect();
 
-        // 1. Top-Left Date & Time Capsule + Top-Right Weather & 7 Quick Icons Capsule
+        // 1. Top-Left Date & Time Pill + Center Weather + Top-Right Quick Icons Capsule
         if self.config.show_header {
-            let time_str = self.cached_time_str.clone();
-            let date_short = self.cached_date_short.clone();
-
-            egui::Area::new(egui::Id::new("zenith_clock_top_left"))
-                .anchor(Align2::LEFT_TOP, Vec2::new(28.0, 18.0))
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(dock_fill)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 48),
-                        ))
-                        .corner_radius(CornerRadius::same(26))
-                        .inner_margin(egui::Margin::symmetric(18, 9))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                ui.label(
-                                    RichText::new(&time_str)
-                                        .font(FontId::proportional(21.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                ui.label(
-                                    RichText::new(&date_short)
-                                        .font(FontId::proportional(10.5))
-                                        .color(Color32::from_rgba_unmultiplied(215, 226, 244, 215)),
-                                );
-                            });
-                        });
-                });
+            self.draw_top_left_clock_pill(ctx, 18.0);
 
             self.draw_center_weather_pill(ctx, 18.0);
 
