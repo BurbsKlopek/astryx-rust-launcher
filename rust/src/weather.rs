@@ -433,6 +433,10 @@ pub fn scene_photo_url(scene: WeatherScene) -> &'static str {
         WeatherScene::AuroraBorealis
         | WeatherScene::LiquidMesh
         | WeatherScene::DeepSpace
+        | WeatherScene::OceanCaustics
+        | WeatherScene::SolarPlasma
+        | WeatherScene::CyberGrid
+        | WeatherScene::BiolumWave
         | WeatherScene::CustomLocal => "",
     }
 }

@@ -48,11 +48,15 @@ pub enum WeatherScene {
     AuroraBorealis,
     LiquidMesh,
     DeepSpace,
+    OceanCaustics,
+    SolarPlasma,
+    CyberGrid,
+    BiolumWave,
     CustomLocal,
 }
 
 impl WeatherScene {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 19] = [
         Self::Auto,
         Self::ClearDay,
         Self::Golden,
@@ -67,6 +71,10 @@ impl WeatherScene {
         Self::AuroraBorealis,
         Self::LiquidMesh,
         Self::DeepSpace,
+        Self::OceanCaustics,
+        Self::SolarPlasma,
+        Self::CyberGrid,
+        Self::BiolumWave,
         Self::CustomLocal,
     ];
 
@@ -86,12 +94,25 @@ impl WeatherScene {
             Self::AuroraBorealis => "Aurora Shader",
             Self::LiquidMesh => "Liquid Mesh",
             Self::DeepSpace => "Deep Space",
+            Self::OceanCaustics => "Abyssal Caustics",
+            Self::SolarPlasma => "Solar Corona",
+            Self::CyberGrid => "Synthwave Grid",
+            Self::BiolumWave => "Silk Ribbons",
             Self::CustomLocal => "Custom 4K Photo",
         }
     }
 
     pub fn is_procedural_shader(self) -> bool {
-        matches!(self, Self::AuroraBorealis | Self::LiquidMesh | Self::DeepSpace)
+        matches!(
+            self,
+            Self::AuroraBorealis
+                | Self::LiquidMesh
+                | Self::DeepSpace
+                | Self::OceanCaustics
+                | Self::SolarPlasma
+                | Self::CyberGrid
+                | Self::BiolumWave
+        )
     }
 }
 

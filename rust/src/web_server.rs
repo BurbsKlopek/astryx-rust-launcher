@@ -672,6 +672,10 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <button class="sec" onclick="post('/api/scene','AuroraBorealis')">Aurora Shader</button>
       <button class="sec" onclick="post('/api/scene','LiquidMesh')">Liquid Mesh</button>
       <button class="sec" onclick="post('/api/scene','DeepSpace')">Deep Space</button>
+      <button class="sec" onclick="post('/api/scene','OceanCaustics')">Abyssal Caustics</button>
+      <button class="sec" onclick="post('/api/scene','SolarPlasma')">Solar Corona</button>
+      <button class="sec" onclick="post('/api/scene','CyberGrid')">Synthwave Grid</button>
+      <button class="sec" onclick="post('/api/scene','BiolumWave')">Silk Ribbons</button>
     </div>
     <div class="row">
       <button class="sec" onclick="post('/api/scene','Rain')">Rain</button>
