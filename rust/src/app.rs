@@ -196,6 +196,9 @@ pub struct AstryxTvApp {
     last_app_idx: usize,
     focus_changed: bool,
     focus_changed_at: Instant,
+    dock_pill_pos: f32,
+    dock_pill_vel: f32,
+    dock_pill_last: Instant,
     modal: ActiveModal,
     modal_stack: Vec<(ActiveModal, usize)>,
     modal_focus: usize,
@@ -374,6 +377,9 @@ impl AstryxTvApp {
             last_app_idx: 0,
             focus_changed: false,
             focus_changed_at: now - Duration::from_secs(2),
+            dock_pill_pos: 0.0,
+            dock_pill_vel: 0.0,
+            dock_pill_last: now,
             modal: if show_welcome {
                 ActiveModal::Welcome
             } else {
@@ -3368,24 +3374,56 @@ impl AstryxTvApp {
             FocusTarget::Dock(pos) => pos,
             _ => 0,
         };
-        let expand_t = ctx.animate_bool_with_time(
-            egui::Id::new((anim_salt, "expand")),
-            pill_focused,
-            0.26,
-        );
-        let ease = 1.0 - (1.0 - expand_t).powi(3);
+
+        // C2-continuous damped spring integrator (silky ease + tiny organic settle on open, crisp close)
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.dock_pill_last)
+            .as_secs_f32()
+            .clamp(0.0, 0.033);
+        self.dock_pill_last = now;
+        let target = if pill_focused { 1.0_f32 } else { 0.0_f32 };
+        let stiffness = 210.0_f32;
+        let damping = if pill_focused { 24.6_f32 } else { 29.0_f32 };
+        let sub_dt = dt * 0.5;
+        for _ in 0..2 {
+            let acc = (target - self.dock_pill_pos) * stiffness - self.dock_pill_vel * damping;
+            self.dock_pill_vel += acc * sub_dt;
+            self.dock_pill_pos += self.dock_pill_vel * sub_dt;
+        }
+        if (target - self.dock_pill_pos).abs() < 0.0015 && self.dock_pill_vel.abs() < 0.005 {
+            self.dock_pill_pos = target;
+            self.dock_pill_vel = 0.0;
+        }
+        let s = self.dock_pill_pos.max(0.0);
+        let s01 = s.clamp(0.0, 1.0);
 
         let items = self.dock_items();
         let n = items.len();
         let gap = 4.0_f32;
         let full_icons_w = n as f32 * slot_sz + n.saturating_sub(1) as f32 * gap;
-        let reveal_w = collapsed_sz + (full_icons_w - collapsed_sz) * ease;
-        let row_h = collapsed_sz + (slot_sz - collapsed_sz) * ease;
+        let collapsed_w = collapsed_sz + 12.0;
+        let collapsed_h = collapsed_sz + 12.0;
+        let expanded_w = full_icons_w + expanded_pad_x * 2.0;
+        let expanded_h = slot_sz + expanded_pad_y * 2.0;
+
+        let pill_w = (collapsed_w + (expanded_w - collapsed_w) * s).max(collapsed_w);
+        let pill_h = collapsed_h + (expanded_h - collapsed_h) * s01;
+
+        let screen = ctx.screen_rect();
+        let pill_right = screen.right() - 28.0;
+        let pill_cy = screen.top() + y_offset + expanded_h * 0.5;
+        let pill_rect = Rect::from_min_max(
+            Pos2::new(pill_right - pill_w, pill_cy - pill_h * 0.5),
+            Pos2::new(pill_right, pill_cy + pill_h * 0.5),
+        );
+        let collapsed_cx = pill_right - collapsed_w * 0.5;
+        let icons_left = pill_right - expanded_pad_x - full_icons_w;
 
         let anim_slot = ctx.animate_value_with_time(
             egui::Id::new((anim_salt, "halo_slot")),
             focused_pos as f32,
-            if expand_t < 0.05 { 0.0 } else { 0.11 },
+            if s01 < 0.08 { 0.0 } else { 0.11 },
         );
 
         let ap_snap = self.airplay.snapshot();
@@ -3407,285 +3445,307 @@ impl AstryxTvApp {
         let mut focus_collapsed = false;
         let mut clicked_action: Option<(usize, usize)> = None;
 
+        let area_w = expanded_w + 18.0;
+        let area_h = expanded_h + 12.0;
+        let area_x = pill_right - area_w + 6.0;
+        let area_y = screen.top() + y_offset - 6.0;
+
         egui::Area::new(egui::Id::new(area_id))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-28.0, y_offset))
+            .fixed_pos(Pos2::new(area_x, area_y))
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                let border_w = 1.0 + 0.6 * ease;
+                let _ = ui.allocate_exact_size(Vec2::new(area_w, area_h), Sense::hover());
+
+                let border_w = 1.0_f32 + 0.6_f32 * s01;
                 let border_col = Color32::from_rgba_unmultiplied(
-                    (255.0 + (accent.r() as f32 - 255.0) * ease) as u8,
-                    (255.0 + (accent.g() as f32 - 255.0) * ease) as u8,
-                    (255.0 + (accent.b() as f32 - 255.0) * ease) as u8,
-                    (44.0 + 156.0 * ease) as u8,
+                    (255.0 + (accent.r() as f32 - 255.0) * s01) as u8,
+                    (255.0 + (accent.g() as f32 - 255.0) * s01) as u8,
+                    (255.0 + (accent.b() as f32 - 255.0) * s01) as u8,
+                    (44.0 + 156.0 * s01) as u8,
                 );
-                let pad_x = (6.0 + (expanded_pad_x - 6.0) * ease).round() as i8;
-                let pad_y = (6.0 + (expanded_pad_y - 6.0) * ease).round() as i8;
 
-                let frame_resp = egui::Frame::NONE
-                    .fill(dock_fill)
-                    .stroke(Stroke::new(border_w, border_col))
-                    .corner_radius(CornerRadius::same(corner_r))
-                    .inner_margin(egui::Margin::symmetric(pad_x, pad_y))
-                    .show(ui, |ui| {
-                        let (row_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(reveal_w, row_h), Sense::hover());
-
-                        // 1. Collapsed ••• trigger with gentle wave bob & pulsing live badge
-                        let dots_alpha = (1.0 - (ease / 0.30).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                        if dots_alpha > 0.01 {
-                            let trig_center =
-                                Pos2::new(row_rect.right() - collapsed_sz * 0.5, row_rect.center().y);
-                            let tp = ui.painter();
-                            tp.circle_filled(
-                                trig_center,
-                                collapsed_sz * 0.44 * (0.72 + 0.28 * dots_alpha),
-                                Color32::from_rgba_unmultiplied(
-                                    255,
-                                    255,
-                                    255,
-                                    (18.0 * dots_alpha) as u8,
-                                ),
-                            );
-                            for i in -1..=1 {
-                                let wave = if lightweight {
-                                    0.0
-                                } else {
-                                    (t * 2.4 - i as f32 * 0.75).sin()
-                                };
-                                let dot_pos = trig_center
-                                    + Vec2::new(i as f32 * 4.5, wave * 1.15);
-                                let dot_r = 1.5 + if lightweight { 0.0 } else { (wave * 0.5 + 0.5) * 0.25 };
-                                tp.circle_filled(
-                                    dot_pos,
-                                    dot_r,
-                                    Color32::from_rgba_unmultiplied(
-                                        220,
-                                        230,
-                                        245,
-                                        (255.0 * dots_alpha) as u8,
-                                    ),
-                                );
-                            }
-                            if has_badge {
-                                let badge_c = Pos2::new(
-                                    trig_center.x + collapsed_sz * 0.5 - dot_off,
-                                    trig_center.y - collapsed_sz * 0.5 + dot_off,
-                                );
-                                let badge_col = Color32::from_rgb(52, 211, 153);
-                                tp.circle_filled(badge_c, 3.4, fade_alpha(badge_col, dots_alpha));
-                                if !lightweight {
-                                    let ring_phase = (t * 0.85).fract();
-                                    let ring_alpha = (1.0 - ring_phase).powi(2) * 0.65 * dots_alpha;
-                                    if ring_alpha > 0.02 {
-                                        tp.circle_stroke(
-                                            badge_c,
-                                            3.4 + ring_phase * 4.4,
-                                            Stroke::new(1.2_f32, fade_alpha(badge_col, ring_alpha)),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        if ease < 0.25 {
-                            let hit = ui.interact(
-                                row_rect,
-                                egui::Id::new((anim_salt, "collapsed_hit")),
-                                Sense::click(),
-                            );
-                            if hit.clicked() {
-                                focus_collapsed = true;
-                            }
-                            hit.on_hover_text("Expand Quick Actions");
-                        }
-
-                        // 2. Shared-element sliding halo + staggered right-to-left cascade icons
-                        if ease > 0.04 {
-                            let orig_clip = ui.clip_rect();
-                            if ease < 0.995 {
-                                ui.set_clip_rect(
-                                    row_rect.expand2(Vec2::new(2.0, 6.0)).intersect(orig_clip),
-                                );
-                            }
-
-                            let icons_left = row_rect.right() - full_icons_w;
-
-                            // Sliding liquid-glass halo tracking focused_pos horizontally
-                            let breath = if pill_focused && !lightweight {
-                                (t * 2.6).sin() * 0.5 + 0.5
-                            } else {
-                                0.0
-                            };
-                            let halo_cx =
-                                icons_left + anim_slot * (slot_sz + gap) + slot_sz * 0.5;
-                            let halo_center = Pos2::new(halo_cx, row_rect.center().y - 1.4 * ease);
-                            let halo_r = base_r + 1.8 + breath * 0.4;
-                            let halo_p = ui.painter();
-                            halo_p.circle_filled(
-                                halo_center,
-                                halo_r,
+                // Fixed subpixel-pinned pill shell (zero 1-frame right-edge lag)
+                {
+                    let p = ui.painter();
+                    if s01 > 0.02 {
+                        p.rect_stroke(
+                            pill_rect.expand(1.5),
+                            CornerRadius::same(corner_r.saturating_add(1)),
+                            Stroke::new(
+                                3.0_f32,
                                 Color32::from_rgba_unmultiplied(
                                     accent.r(),
                                     accent.g(),
                                     accent.b(),
-                                    (76.0 * ease) as u8,
+                                    (24.0 * s01) as u8,
                                 ),
-                            );
-                            halo_p.circle_stroke(
-                                halo_center,
-                                halo_r,
-                                Stroke::new(1.8_f32, fade_alpha(accent, ease)),
-                            );
-                            // Crisp top specular highlight arc inside the sliding halo
-                            let mut spec_pts = Vec::with_capacity(9);
-                            for s_i in 0..=8 {
-                                let ang = -std::f32::consts::PI * 0.78
-                                    + (s_i as f32 / 8.0) * std::f32::consts::PI * 0.56;
-                                spec_pts.push(
-                                    halo_center
-                                        + Vec2::new(ang.cos() * (halo_r - 1.8), ang.sin() * (halo_r - 1.8)),
+                            ),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    p.rect_filled(pill_rect, CornerRadius::same(corner_r), dock_fill);
+                    p.rect_stroke(
+                        pill_rect,
+                        CornerRadius::same(corner_r),
+                        Stroke::new(border_w, border_col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                // 1. Collapsed ••• trigger with gentle wave bob & pulsing live badge
+                let dots_alpha = (1.0 - (s01 / 0.32).clamp(0.0, 1.0)).powi(2);
+                if dots_alpha > 0.01 {
+                    let trig_center = Pos2::new(collapsed_cx, pill_cy);
+                    let tp = ui.painter();
+                    tp.circle_filled(
+                        trig_center,
+                        collapsed_sz * 0.44 * (0.72 + 0.28 * dots_alpha),
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            (18.0 * dots_alpha) as u8,
+                        ),
+                    );
+                    for i in -1..=1 {
+                        let wave = if lightweight {
+                            0.0
+                        } else {
+                            (t * 2.4 - i as f32 * 0.75).sin()
+                        };
+                        let dot_pos = trig_center + Vec2::new(i as f32 * 4.5, wave * 1.15);
+                        let dot_r =
+                            1.5 + if lightweight { 0.0 } else { (wave * 0.5 + 0.5) * 0.25 };
+                        tp.circle_filled(
+                            dot_pos,
+                            dot_r,
+                            Color32::from_rgba_unmultiplied(
+                                220,
+                                230,
+                                245,
+                                (255.0 * dots_alpha) as u8,
+                            ),
+                        );
+                    }
+                    if has_badge {
+                        let badge_c = Pos2::new(
+                            trig_center.x + collapsed_sz * 0.5 - dot_off,
+                            trig_center.y - collapsed_sz * 0.5 + dot_off,
+                        );
+                        let badge_col = Color32::from_rgb(52, 211, 153);
+                        tp.circle_filled(badge_c, 3.4, fade_alpha(badge_col, dots_alpha));
+                        if !lightweight {
+                            let ring_phase = (t * 0.85).fract();
+                            let ring_alpha = (1.0 - ring_phase).powi(2) * 0.65 * dots_alpha;
+                            if ring_alpha > 0.02 {
+                                tp.circle_stroke(
+                                    badge_c,
+                                    3.4 + ring_phase * 4.4,
+                                    Stroke::new(1.2_f32, fade_alpha(badge_col, ring_alpha)),
                                 );
                             }
-                            halo_p.add(egui::Shape::line(
-                                spec_pts,
-                                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, (110.0 * ease) as u8)),
-                            ));
-
-                            for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
-                                let rev_idx = n.saturating_sub(1).saturating_sub(pos) as f32;
-                                let stagger = if n > 1 {
-                                    (rev_idx / (n - 1) as f32) * 0.36
-                                } else {
-                                    0.0
-                                };
-                                let item_t = ((ease - stagger) / (1.0 - stagger).max(0.01))
-                                    .clamp(0.0, 1.0);
-                                let item_ease = 1.0 - (1.0 - item_t).powi(3);
-                                if item_ease <= 0.01 {
-                                    continue;
-                                }
-
-                                let slot_cx = icons_left + pos as f32 * (slot_sz + gap) + slot_sz * 0.5;
-                                let slot_rect = Rect::from_center_size(
-                                    Pos2::new(slot_cx, row_rect.center().y),
-                                    Vec2::splat(slot_sz),
-                                );
-                                let focused =
-                                    self.modal == ActiveModal::None && self.focus == FocusTarget::Dock(pos);
-                                let focus_anim = ctx.animate_bool_with_time(
-                                    egui::Id::new((anim_salt, "btn_focus", action_id)),
-                                    focused,
-                                    0.12,
-                                );
-
-                                let slide_x = (1.0 - item_ease) * 14.0;
-                                let lift_y = -focus_anim * 1.4;
-                                let icon_center =
-                                    slot_rect.center() + Vec2::new(slide_x, lift_y);
-
-                                let resp = ui.interact(
-                                    slot_rect,
-                                    egui::Id::new((anim_salt, "slot", action_id)),
-                                    Sense::click(),
-                                );
-
-                                {
-                                    let p = ui.painter();
-                                    let backing_alpha = 18.0 * item_ease * (1.0 - focus_anim * 0.85);
-                                    if backing_alpha > 0.5 {
-                                        p.circle_filled(
-                                            icon_center,
-                                            base_r * (0.82 + 0.18 * item_ease),
-                                            Color32::from_rgba_unmultiplied(
-                                                255,
-                                                255,
-                                                255,
-                                                backing_alpha as u8,
-                                            ),
-                                        );
-                                    }
-
-                                    let base_icon_color = if action_id == 1 {
-                                        if self.status.is_vpn_active {
-                                            if focused {
-                                                Color32::from_rgb(74, 222, 128)
-                                            } else {
-                                                Color32::from_rgb(52, 211, 153)
-                                            }
-                                        } else if focused {
-                                            Color32::from_rgb(252, 138, 138)
-                                        } else {
-                                            Color32::from_rgb(248, 113, 113)
-                                        }
-                                    } else if action_id == 7 && !focused {
-                                        accent
-                                    } else if action_id == 8 && is_casting_now {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else if focused {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_rgb(225, 232, 245)
-                                    };
-                                    Self::draw_dock_icon(
-                                        p,
-                                        icon_center,
-                                        action_id,
-                                        fade_alpha(base_icon_color, item_ease),
-                                    );
-
-                                    let dot_br =
-                                        icon_center + Vec2::new(slot_sz * 0.5 - dot_off, slot_sz * 0.5 - dot_off);
-                                    let dot_tr =
-                                        icon_center + Vec2::new(slot_sz * 0.5 - dot_off, -slot_sz * 0.5 + dot_off);
-                                    if action_id == 0 {
-                                        let dot_c = if self.status.is_connected {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else {
-                                            Color32::from_rgb(248, 113, 113)
-                                        };
-                                        p.circle_filled(dot_br, 3.0, fade_alpha(dot_c, item_ease));
-                                    } else if action_id == 1 {
-                                        let dot_c = if self.status.is_vpn_active {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else {
-                                            Color32::from_rgb(248, 113, 113)
-                                        };
-                                        p.circle_filled(dot_br, 3.0, fade_alpha(dot_c, item_ease));
-                                    } else if action_id == 6 && self.has_update_available() {
-                                        p.circle_filled(
-                                            dot_tr,
-                                            3.6,
-                                            fade_alpha(Color32::from_rgb(52, 211, 153), item_ease),
-                                        );
-                                    } else if action_id == 8 {
-                                        let dot_c = if is_casting_now {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else if self.config.airplay_enabled
-                                            || self.cast_env.google_cast_installed
-                                        {
-                                            Color32::from_rgb(56, 189, 248)
-                                        } else {
-                                            Color32::from_rgb(148, 163, 184)
-                                        };
-                                        p.circle_filled(dot_br, 3.0, fade_alpha(dot_c, item_ease));
-                                    }
-                                }
-
-                                if resp.clicked() && ease > 0.45 {
-                                    clicked_action = Some((pos, action_id));
-                                }
-                                resp.on_hover_text(tip);
-                            }
-
-                            ui.set_clip_rect(orig_clip);
                         }
-                    });
+                    }
+                }
+
+                if s01 < 0.25 {
+                    let hit = ui.interact(
+                        pill_rect,
+                        egui::Id::new((anim_salt, "collapsed_hit")),
+                        Sense::click(),
+                    );
+                    if hit.clicked() {
+                        focus_collapsed = true;
+                    }
+                    hit.on_hover_text("Expand Quick Actions");
+                }
+
+                // 2. Fan-out gliding icons + shared-element sliding focus halo (unclipped)
+                if s01 > 0.04 {
+                    let halo_alpha = ((s01 - 0.10) / 0.45).clamp(0.0, 1.0);
+                    if halo_alpha > 0.01 {
+                        let breath = if pill_focused && !lightweight {
+                            (t * 2.6).sin() * 0.5 + 0.5
+                        } else {
+                            0.0
+                        };
+                        let halo_final_cx =
+                            icons_left + anim_slot * (slot_sz + gap) + slot_sz * 0.5;
+                        let halo_cx = collapsed_cx + (halo_final_cx - collapsed_cx) * s;
+                        let halo_center = Pos2::new(halo_cx, pill_cy - 1.4 * s01);
+                        let halo_r = (base_r + 1.8 + breath * 0.4) * (0.78 + 0.22 * s01);
+                        let halo_p = ui.painter();
+                        halo_p.circle_filled(
+                            halo_center,
+                            halo_r,
+                            Color32::from_rgba_unmultiplied(
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
+                                (76.0 * halo_alpha) as u8,
+                            ),
+                        );
+                        halo_p.circle_stroke(
+                            halo_center,
+                            halo_r,
+                            Stroke::new(1.8_f32, fade_alpha(accent, halo_alpha)),
+                        );
+                        let mut spec_pts = Vec::with_capacity(9);
+                        for s_i in 0..=8 {
+                            let ang = -std::f32::consts::PI * 0.78
+                                + (s_i as f32 / 8.0) * std::f32::consts::PI * 0.56;
+                            spec_pts.push(
+                                halo_center
+                                    + Vec2::new(
+                                        ang.cos() * (halo_r - 1.8),
+                                        ang.sin() * (halo_r - 1.8),
+                                    ),
+                            );
+                        }
+                        halo_p.add(egui::Shape::line(
+                            spec_pts,
+                            Stroke::new(
+                                1.2_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    255,
+                                    255,
+                                    255,
+                                    (110.0 * halo_alpha) as u8,
+                                ),
+                            ),
+                        ));
+                    }
+
+                    for (pos, (action_id, tip)) in items.iter().copied().enumerate() {
+                        let rev_idx = n.saturating_sub(1).saturating_sub(pos) as f32;
+                        let delay = if n > 1 {
+                            (rev_idx / (n - 1) as f32) * 0.22
+                        } else {
+                            0.0
+                        };
+                        let raw_a =
+                            ((s01 - delay) / (0.55 - delay).max(0.15)).clamp(0.0, 1.0);
+                        let item_alpha = raw_a * raw_a * (3.0 - 2.0 * raw_a);
+                        if item_alpha <= 0.01 {
+                            continue;
+                        }
+
+                        let final_cx = icons_left + pos as f32 * (slot_sz + gap) + slot_sz * 0.5;
+                        let cur_cx = collapsed_cx + (final_cx - collapsed_cx) * s;
+                        let focused =
+                            self.modal == ActiveModal::None && self.focus == FocusTarget::Dock(pos);
+                        let focus_anim = ctx.animate_bool_with_time(
+                            egui::Id::new((anim_salt, "btn_focus", action_id)),
+                            focused,
+                            0.12,
+                        );
+                        let lift_y = -focus_anim * 1.4 * s01;
+                        let icon_center = Pos2::new(cur_cx, pill_cy + lift_y);
+
+                        {
+                            let p = ui.painter();
+                            let backing_alpha = 18.0 * item_alpha * (1.0 - focus_anim * 0.85);
+                            if backing_alpha > 0.5 {
+                                p.circle_filled(
+                                    icon_center,
+                                    base_r * (0.82 + 0.18 * item_alpha),
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        backing_alpha as u8,
+                                    ),
+                                );
+                            }
+
+                            let base_icon_color = if action_id == 1 {
+                                if self.status.is_vpn_active {
+                                    if focused {
+                                        Color32::from_rgb(74, 222, 128)
+                                    } else {
+                                        Color32::from_rgb(52, 211, 153)
+                                    }
+                                } else if focused {
+                                    Color32::from_rgb(252, 138, 138)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                }
+                            } else if action_id == 7 && !focused {
+                                accent
+                            } else if action_id == 8 && is_casting_now {
+                                Color32::from_rgb(52, 211, 153)
+                            } else if focused {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(225, 232, 245)
+                            };
+                            Self::draw_dock_icon(
+                                p,
+                                icon_center,
+                                action_id,
+                                fade_alpha(base_icon_color, item_alpha),
+                            );
+
+                            let dot_br = icon_center
+                                + Vec2::new(slot_sz * 0.5 - dot_off, slot_sz * 0.5 - dot_off);
+                            let dot_tr = icon_center
+                                + Vec2::new(slot_sz * 0.5 - dot_off, -slot_sz * 0.5 + dot_off);
+                            if action_id == 0 {
+                                let dot_c = if self.status.is_connected {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                };
+                                p.circle_filled(dot_br, 3.0, fade_alpha(dot_c, item_alpha));
+                            } else if action_id == 1 {
+                                let dot_c = if self.status.is_vpn_active {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else {
+                                    Color32::from_rgb(248, 113, 113)
+                                };
+                                p.circle_filled(dot_br, 3.0, fade_alpha(dot_c, item_alpha));
+                            } else if action_id == 6 && self.has_update_available() {
+                                p.circle_filled(
+                                    dot_tr,
+                                    3.6,
+                                    fade_alpha(Color32::from_rgb(52, 211, 153), item_alpha),
+                                );
+                            } else if action_id == 8 {
+                                let dot_c = if is_casting_now {
+                                    Color32::from_rgb(52, 211, 153)
+                                } else if self.config.airplay_enabled
+                                    || self.cast_env.google_cast_installed
+                                {
+                                    Color32::from_rgb(56, 189, 248)
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                };
+                                p.circle_filled(dot_br, 3.0, fade_alpha(dot_c, item_alpha));
+                            }
+                        }
+
+                        if s01 > 0.55 {
+                            let slot_rect = Rect::from_center_size(
+                                Pos2::new(cur_cx, pill_cy),
+                                Vec2::splat(slot_sz),
+                            );
+                            let resp = ui.interact(
+                                slot_rect,
+                                egui::Id::new((anim_salt, "slot", action_id)),
+                                Sense::click(),
+                            );
+                            if resp.clicked() {
+                                clicked_action = Some((pos, action_id));
+                            }
+                            resp.on_hover_text(tip);
+                        }
+                    }
+                }
 
                 // 3. Subtle top-rim specular light sweep along the expanded glass pill
-                if ease > 0.35 && !lightweight {
-                    let fr = frame_resp.response.rect;
-                    let span_start = fr.left() + corner_r as f32;
-                    let span_end = fr.right() - corner_r as f32;
+                if s01 > 0.35 && !lightweight {
+                    let span_start = pill_rect.left() + corner_r as f32;
+                    let span_end = pill_rect.right() - corner_r as f32;
                     let span_w = (span_end - span_start).max(1.0);
                     let half_glint = (span_w * 0.16).min(38.0);
                     if span_w > half_glint * 2.2 {
@@ -3696,16 +3756,29 @@ impl AstryxTvApp {
                         if gx1 > gx0 + 2.0 {
                             let mid = (gx0 + gx1) * 0.5;
                             let p = ui.painter();
-                            let gy = fr.top() + 0.8;
-                            let alpha_core = (115.0 * ease * ((1.0 - (sweep_phase - 0.5).abs() * 2.0).clamp(0.2, 1.0))) as u8;
+                            let gy = pill_rect.top() + 0.8;
+                            let alpha_core = (115.0
+                                * s01
+                                * ((1.0 - (sweep_phase - 0.5).abs() * 2.0).clamp(0.2, 1.0)))
+                                as u8;
                             let glint_col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_core);
-                            let fade_col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha_core / 3);
-                            p.line_segment([Pos2::new(gx0, gy), Pos2::new(mid, gy)], Stroke::new(1.3_f32, fade_col));
+                            let fade_col =
+                                Color32::from_rgba_unmultiplied(255, 255, 255, alpha_core / 3);
                             p.line_segment(
-                                [Pos2::new(mid - half_glint * 0.35, gy), Pos2::new(mid + half_glint * 0.35, gy)],
+                                [Pos2::new(gx0, gy), Pos2::new(mid, gy)],
+                                Stroke::new(1.3_f32, fade_col),
+                            );
+                            p.line_segment(
+                                [
+                                    Pos2::new(mid - half_glint * 0.35, gy),
+                                    Pos2::new(mid + half_glint * 0.35, gy),
+                                ],
                                 Stroke::new(1.5_f32, glint_col),
                             );
-                            p.line_segment([Pos2::new(mid, gy), Pos2::new(gx1, gy)], Stroke::new(1.3_f32, fade_col));
+                            p.line_segment(
+                                [Pos2::new(mid, gy), Pos2::new(gx1, gy)],
+                                Stroke::new(1.3_f32, fade_col),
+                            );
                         }
                     }
                 }
@@ -12517,7 +12590,17 @@ impl eframe::App for AstryxTvApp {
             .map(|(_, at)| at.elapsed().as_secs_f32() > 2.6)
             .unwrap_or(false);
         let had_ui_input = ctx.input(|i| !i.events.is_empty() || i.pointer.any_down());
+        let dock_target = if self.modal == ActiveModal::None
+            && matches!(self.focus, FocusTarget::Dock(_))
+        {
+            1.0_f32
+        } else {
+            0.0_f32
+        };
+        let dock_pill_animating = (dock_target - self.dock_pill_pos).abs() > 0.0015
+            || self.dock_pill_vel.abs() > 0.005;
         let wants_high_fps = had_ui_input
+            || dock_pill_animating
             || self.last_input_at.elapsed() < Duration::from_millis(1500)
             || self.focus_changed
             || self.focus_changed_at.elapsed() < Duration::from_millis(420)
