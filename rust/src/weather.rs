@@ -37,6 +37,9 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize) -> Option<Vec<u8>> {
 }
 
 fn fetch_bounded_url(url: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    if !url.trim().starts_with("https://") {
+        return None;
+    }
     let resp = weather_agent().get(url).call().ok()?;
     if let Some(cl) = resp.header("Content-Length").and_then(|s| s.parse::<usize>().ok()) {
         if cl > max_bytes {
@@ -296,8 +299,18 @@ pub fn fetch_weather_for(lat: f64, lon: f64) -> Option<WeatherData> {
         .unwrap_or_else(|| "16:05".to_string());
 
     let updated_hm = Local::now().format("%H:%M").to_string();
-    let now_m = to_mins(&updated_hm);
-    let is_golden = (now_m - to_mins(&sunrise)).abs() <= 45 || (now_m - to_mins(&sunset)).abs() <= 45;
+    let city_now_hm = cur
+        .time
+        .as_deref()
+        .map(hm_from_iso)
+        .filter(|s| s.len() == 5 && s.contains(':'))
+        .unwrap_or_else(|| updated_hm.clone());
+    let now_m = to_mins(&city_now_hm);
+    let cyclic_close = |a: i32, b: i32| {
+        let diff = (a - b).abs();
+        diff.min(1440 - diff) <= 45
+    };
+    let is_golden = cyclic_close(now_m, to_mins(&sunrise)) || cyclic_close(now_m, to_mins(&sunset));
 
     let scene = match wcode {
         83..=99 => WeatherScene::Storm,
@@ -467,6 +480,7 @@ pub fn fetch_wallpaper_image(
                 File::open(&cache_path)
                     .ok()
                     .and_then(|f| read_bounded(f, MAX_WALLPAPER_BYTES))
+                    .filter(|b| validate_image_header(b).is_ok())
             } else {
                 None
             }
@@ -476,9 +490,16 @@ pub fn fetch_wallpaper_image(
         match cached {
             Some(c) if !c.is_empty() => c,
             _ => {
+                let _ = fs::remove_file(&cache_path);
                 let b = fetch_bounded_url(scene_photo_url(scene), MAX_WALLPAPER_BYTES)?;
+                validate_image_header(&b).ok()?;
                 let _ = fs::create_dir_all(&resolved_cache);
-                let _ = fs::write(&cache_path, &b);
+                let tmp_path = Path::new(&resolved_cache).join(format!("wp_{scene:?}.bin.tmp"));
+                if fs::write(&tmp_path, &b).is_ok() {
+                    if fs::rename(&tmp_path, &cache_path).is_err() {
+                        let _ = fs::remove_file(&tmp_path);
+                    }
+                }
                 b
             }
         }

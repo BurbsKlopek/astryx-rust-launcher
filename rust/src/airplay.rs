@@ -1,15 +1,15 @@
 use crate::bridge;
 use crate::weather::{validate_image_header, MAX_WALLPAPER_BYTES};
 use crate::web_server::{
-    is_allowed_host, is_lan_peer_ip, is_safe_http_url, normalize_ip, read_body_chunked,
-    read_line_limited, sanitize_log_str, ConnGuard, ConnTracker,
+    cleanup_prefixed_files, is_allowed_host, is_lan_peer_ip, is_safe_http_url, normalize_ip,
+    now_millis_stamp, read_body_chunked, read_line_limited, sanitize_log_str,
+    write_atomic_cache_file, ConnGuard, ConnTracker,
 };
 use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -96,6 +96,30 @@ struct ActiveRaopSession {
     session_id: String,
     client_ip: IpAddr,
     stop: Arc<AtomicBool>,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+static GLOBAL_RAOP_SESSION: OnceLock<Arc<Mutex<Option<ActiveRaopSession>>>> = OnceLock::new();
+
+fn global_raop_session() -> Arc<Mutex<Option<ActiveRaopSession>>> {
+    Arc::clone(GLOBAL_RAOP_SESSION.get_or_init(|| Arc::new(Mutex::new(None))))
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn stop_active_audio_session() {
+    let sess = global_raop_session();
+    if let Ok(mut guard) = sess.lock() {
+        if let Some(cur) = guard.take() {
+            cur.stop.store(true, Ordering::SeqCst);
+        }
+    }
+    bridge::airplay_audio_stop();
 }
 
 pub struct AirPlayController {
@@ -199,8 +223,8 @@ impl AirPlayController {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        stop_active_audio_session();
         bridge::stop_airplay_nsd();
-        bridge::airplay_audio_stop();
         for h in self.worker_handles.drain(..) {
             let _ = h.join();
         }
@@ -352,6 +376,7 @@ fn handle_airplay_http_conn(
         let mut parts = req_trimmed.split_whitespace();
         let method = parts.next().unwrap_or("GET").to_string();
         let raw_target = parts.next().unwrap_or("/");
+        let http_version = parts.next().unwrap_or("HTTP/1.1");
         let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
         log::info!(
             "AirPlay HTTP {} {} from {}",
@@ -364,6 +389,7 @@ fn handle_airplay_http_conn(
         let mut content_len: usize = 0;
         let mut invalid_framing = false;
         let mut close_conn = false;
+        let mut host_seen = false;
         let mut host_hdr = String::new();
         let mut browser_origin_hdr = false;
         let mut hdr_count = 0usize;
@@ -397,6 +423,10 @@ fn handle_airplay_http_conn(
                 {
                     close_conn = true;
                 } else if k.eq_ignore_ascii_case("Host") {
+                    if host_seen {
+                        invalid_framing = true;
+                    }
+                    host_seen = true;
                     host_hdr = v.trim().to_string();
                 } else if k.eq_ignore_ascii_case("Origin")
                     || k.eq_ignore_ascii_case("Referer")
@@ -415,7 +445,12 @@ fn handle_airplay_http_conn(
             send_http(&mut stream, "403 Forbidden", "text/plain", b"Cross-origin requests disallowed", true);
             break;
         }
-        if !host_hdr.is_empty() && !is_allowed_host(&host_hdr, local_ip, AIRPLAY_VIDEO_PORT, false) {
+        if host_hdr.is_empty() {
+            if http_version.eq_ignore_ascii_case("HTTP/1.1") {
+                send_http(&mut stream, "400 Bad Request", "text/plain", b"Missing Host header", true);
+                break;
+            }
+        } else if !is_allowed_host(&host_hdr, local_ip, AIRPLAY_VIDEO_PORT, false) {
             send_http(&mut stream, "403 Forbidden", "text/plain", b"Untrusted Host header", true);
             break;
         }
@@ -530,6 +565,7 @@ fn handle_airplay_http_conn(
                     send_http(&mut stream, "409 Conflict", "text/plain", b"Active non-AirPlay session", close_conn);
                 } else {
                     bridge::cast_stop();
+                    cleanup_prefixed_files(cache_dir, "airplay_photo", None);
                     if let Ok(mut st) = status.lock() {
                         st.video_active = false;
                         st.photo_active = false;
@@ -549,20 +585,24 @@ fn handle_airplay_http_conn(
                 } else if let Err(msg) = validate_image_header(&body) {
                     send_http(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes(), close_conn);
                 } else {
-                    let mut p = PathBuf::from(cache_dir);
-                    let _ = fs::create_dir_all(&p);
-                    p.push("airplay_photo.img");
-                    let path_str = p.to_string_lossy().to_string();
-                    if fs::write(&p, &body).is_ok() && bridge::cast_show_photo(&path_str, "AirPlay") {
-                        if let Ok(mut st) = status.lock() {
-                            st.photo_active = true;
-                            st.video_active = false;
-                            st.now_playing_title = "AirPlay Photo".to_string();
-                            st.client_ip = client_ip.to_string();
-                            st.last_event = format!("Displaying photo from {client_ip}");
+                    let fname = format!("airplay_photo_{}.img", now_millis_stamp());
+                    if let Some(p) = write_atomic_cache_file(cache_dir, &fname, &body) {
+                        cleanup_prefixed_files(cache_dir, "airplay_photo", Some(&fname));
+                        let path_str = p.to_string_lossy().to_string();
+                        if bridge::cast_show_photo(&path_str, "AirPlay") {
+                            if let Ok(mut st) = status.lock() {
+                                st.photo_active = true;
+                                st.video_active = false;
+                                st.now_playing_title = "AirPlay Photo".to_string();
+                                st.client_ip = client_ip.to_string();
+                                st.last_event = format!("Displaying photo from {client_ip}");
+                            }
+                            ctx.request_repaint();
+                            send_http(&mut stream, "200 OK", "text/parameters", b"", close_conn);
+                        } else {
+                            let _ = fs::remove_file(&p);
+                            send_http(&mut stream, "500 Internal Server Error", "text/plain", b"Photo failed", close_conn);
                         }
-                        ctx.request_repaint();
-                        send_http(&mut stream, "200 OK", "text/parameters", b"", close_conn);
                     } else {
                         send_http(&mut stream, "500 Internal Server Error", "text/plain", b"Photo failed", close_conn);
                     }
@@ -703,7 +743,14 @@ fn extract_xml_plist_value(xml: &str, key: &str, tag: &str) -> Option<String> {
     let close = format!("</{tag}>");
     let s = rest.find(&open)? + open.len();
     let e = rest[s..].find(&close)?;
-    Some(rest[s..s + e].trim().to_string())
+    let unescaped = rest[s..s + e]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    Some(unescaped)
 }
 
 fn extract_title_from_url(url: &str) -> String {
@@ -735,7 +782,7 @@ fn run_raop_audio_server(
     log::info!("Astryx AirPlay RAOP Audio server listening on port {AIRPLAY_AUDIO_PORT}");
 
     let tracker = Arc::new(Mutex::new(ConnTracker::default()));
-    let active_session: Arc<Mutex<Option<ActiveRaopSession>>> = Arc::new(Mutex::new(None));
+    let active_session = global_raop_session();
 
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -770,6 +817,77 @@ fn run_raop_audio_server(
     }
 }
 
+fn rtsp_body_cap(method: &str) -> usize {
+    match method {
+        "SET_PARAMETER" => 64 * 1024,
+        "ANNOUNCE" => 16 * 1024,
+        _ => 8 * 1024,
+    }
+}
+
+fn read_rtsp_req_line_polling<R: BufRead>(
+    reader: &mut R,
+    stream: &TcpStream,
+    global_stop: &AtomicBool,
+    setup_stop: &Option<Arc<AtomicBool>>,
+    last_activity_ms: &Option<Arc<AtomicU64>>,
+) -> Option<String> {
+    let idle_start = Instant::now();
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        if global_stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        if let Some(ref s) = setup_stop {
+            if s.load(Ordering::SeqCst) {
+                return None;
+            }
+        }
+        if let Some(ref act) = last_activity_ms {
+            // Keep active audio streaming sessions alive indefinitely while RTP packets flow;
+            // tear down after 180s with neither RTSP nor RTP audio activity.
+            let last = act.load(Ordering::Acquire);
+            if now_epoch_ms().saturating_sub(last) > 180_000 {
+                return None;
+            }
+        } else if idle_start.elapsed() >= Duration::from_secs(25) {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        match reader
+            .by_ref()
+            .take((MAX_AIRPLAY_LINE_BYTES.saturating_sub(buf.len()) + 1) as u64)
+            .read_until(b'\n', &mut buf)
+        {
+            Ok(0) => return None,
+            Ok(_) => {
+                if buf.len() > MAX_AIRPLAY_LINE_BYTES {
+                    return None;
+                }
+                if buf.ends_with(b"\n") {
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+            }
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::TimedOut
+                    || e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn stop_and_join_workers(
+    setup_stop: &mut Option<Arc<AtomicBool>>,
+    workers: &mut Vec<JoinHandle<()>>,
+) {
+    if let Some(s) = setup_stop.take() {
+        s.store(true, Ordering::SeqCst);
+    }
+    for h in workers.drain(..) {
+        let _ = h.join();
+    }
+}
+
 fn handle_raop_rtsp_conn(
     mut stream: TcpStream,
     peer_ip: IpAddr,
@@ -789,6 +907,8 @@ fn handle_raop_rtsp_conn(
     let client_ip_str = peer_ip.to_string();
     let mut owned_session_id: Option<String> = None;
     let mut setup_stop: Option<Arc<AtomicBool>> = None;
+    let mut session_activity_ms: Option<Arc<AtomicU64>> = None;
+    let mut udp_workers: Vec<JoinHandle<()>> = Vec::new();
     let mut empty_lines = 0usize;
 
     while !global_stop.load(Ordering::SeqCst) {
@@ -797,10 +917,19 @@ fn handle_raop_rtsp_conn(
                 break;
             }
         }
-        let req_deadline = Instant::now() + Duration::from_secs(25);
-        let Some(req_line) = read_line_limited(&mut reader, &stream, MAX_AIRPLAY_LINE_BYTES, req_deadline) else {
+        let Some(req_line) = read_rtsp_req_line_polling(
+            &mut reader,
+            &stream,
+            &global_stop,
+            &setup_stop,
+            &session_activity_ms,
+        ) else {
             break;
         };
+        if let Some(ref act) = session_activity_ms {
+            act.store(now_epoch_ms(), Ordering::Release);
+        }
+        let req_deadline = Instant::now() + Duration::from_secs(25);
         let req_trimmed = req_line.trim();
         if req_trimmed.is_empty() {
             empty_lines += 1;
@@ -815,6 +944,7 @@ fn handle_raop_rtsp_conn(
         let method = req_parts.next().unwrap_or("");
         let uri = req_parts.next().unwrap_or("*");
 
+        let mut cseq_seen = false;
         let mut cseq = String::from("1");
         let mut content_len_seen = false;
         let mut content_len: usize = 0;
@@ -822,6 +952,7 @@ fn handle_raop_rtsp_conn(
         let mut content_type = String::new();
         let mut has_challenge = false;
         let mut transport_req = String::new();
+        let mut session_seen = false;
         let mut req_session = String::new();
         let mut hdr_count = 0usize;
 
@@ -841,6 +972,10 @@ fn handle_raop_rtsp_conn(
             }
             if let Some((k, v)) = h.split_once(':') {
                 if k.eq_ignore_ascii_case("CSeq") {
+                    if cseq_seen {
+                        invalid_framing = true;
+                    }
+                    cseq_seen = true;
                     cseq = sanitize_cseq(v);
                 } else if k.eq_ignore_ascii_case("Transfer-Encoding") {
                     invalid_framing = true;
@@ -860,6 +995,10 @@ fn handle_raop_rtsp_conn(
                 } else if k.eq_ignore_ascii_case("Transport") {
                     transport_req = v.trim().to_string();
                 } else if k.eq_ignore_ascii_case("Session") {
+                    if session_seen {
+                        invalid_framing = true;
+                    }
+                    session_seen = true;
                     req_session = v.trim().to_string();
                 }
             }
@@ -869,7 +1008,7 @@ fn handle_raop_rtsp_conn(
             send_rtsp_status(&mut stream, "400 Bad Request", &cseq, &[], &[]);
             break;
         }
-        if content_len > 1024 * 1024 {
+        if content_len > rtsp_body_cap(method) {
             send_rtsp_status(&mut stream, "413 Request Entity Too Large", &cseq, &[], &[]);
             break;
         }
@@ -916,18 +1055,43 @@ fn handle_raop_rtsp_conn(
                 send_rtsp(&mut stream, &cseq, &[]);
             }
             "SETUP" => {
-                // Stop any prior SETUP workers on this connection before spawning replacements
-                if let Some(prev_stop) = setup_stop.take() {
-                    prev_stop.store(true, Ordering::SeqCst);
-                }
+                // Stop and join any prior SETUP workers on this connection before spawning replacements
+                stop_and_join_workers(&mut setup_stop, &mut udp_workers);
 
-                // Check active RAOP session ownership across connections
+                let now_ms = now_epoch_ms();
                 let new_sess_id = generate_session_id();
                 let new_stop = Arc::new(AtomicBool::new(false));
+                let new_activity = Arc::new(AtomicU64::new(now_ms));
+
+                let (Some(audio_udp), Some(ctrl_udp), Some(timing_udp)) = (
+                    bind_udp_dual_stack(),
+                    bind_udp_dual_stack(),
+                    bind_udp_dual_stack(),
+                ) else {
+                    send_rtsp_status(&mut stream, "500 Internal Server Error", &cseq, &[], &[]);
+                    continue;
+                };
+                let (Ok(a_addr), Ok(c_addr), Ok(t_addr)) = (
+                    audio_udp.local_addr(),
+                    ctrl_udp.local_addr(),
+                    timing_udp.local_addr(),
+                ) else {
+                    send_rtsp_status(&mut stream, "500 Internal Server Error", &cseq, &[], &[]);
+                    continue;
+                };
+                let audio_port = a_addr.port();
+                let ctrl_port = c_addr.port();
+                let timing_port = t_addr.port();
+
+                // Check active RAOP session ownership across connections (allow preemption after 20s idle)
                 let mut busy_other = false;
                 if let Ok(mut guard) = active_session.lock() {
                     if let Some(ref cur) = *guard {
-                        if cur.client_ip != peer_ip && !cur.stop.load(Ordering::SeqCst) {
+                        let idle_ms = now_ms.saturating_sub(cur.last_activity_ms.load(Ordering::Acquire));
+                        if cur.client_ip != peer_ip
+                            && !cur.stop.load(Ordering::SeqCst)
+                            && idle_ms < 20_000
+                        {
                             busy_other = true;
                         } else {
                             cur.stop.store(true, Ordering::SeqCst);
@@ -938,6 +1102,7 @@ fn handle_raop_rtsp_conn(
                             session_id: new_sess_id.clone(),
                             client_ip: peer_ip,
                             stop: Arc::clone(&new_stop),
+                            last_activity_ms: Arc::clone(&new_activity),
                         });
                     }
                 }
@@ -948,43 +1113,31 @@ fn handle_raop_rtsp_conn(
 
                 owned_session_id = Some(new_sess_id.clone());
                 setup_stop = Some(Arc::clone(&new_stop));
-
-                let audio_udp = bind_udp_dual_stack();
-                let ctrl_udp = bind_udp_dual_stack();
-                let timing_udp = bind_udp_dual_stack();
-                let audio_port = audio_udp
-                    .as_ref()
-                    .and_then(|s| s.local_addr().ok())
-                    .map(|a| a.port())
-                    .unwrap_or(6000);
-                let ctrl_port = ctrl_udp
-                    .as_ref()
-                    .and_then(|s| s.local_addr().ok())
-                    .map(|a| a.port())
-                    .unwrap_or(6001);
-                let timing_port = timing_udp
-                    .as_ref()
-                    .and_then(|s| s.local_addr().ok())
-                    .map(|a| a.port())
-                    .unwrap_or(6002);
+                session_activity_ms = Some(Arc::clone(&new_activity));
 
                 bridge::airplay_audio_start(44_100, 2);
-                if let Some(udp) = audio_udp {
+                {
                     let g_stop = Arc::clone(&global_stop);
                     let s_stop = Arc::clone(&new_stop);
-                    std::thread::spawn(move || {
-                        let _ = udp.set_read_timeout(Some(Duration::from_millis(200)));
+                    let act_ref = Arc::clone(&new_activity);
+                    udp_workers.push(std::thread::spawn(move || {
+                        let _ = audio_udp.set_read_timeout(Some(Duration::from_millis(200)));
                         let mut pkt = [0u8; 4096];
                         let mut le_pcm = Vec::with_capacity(4096);
                         let mut pinned_ssrc: Option<u32> = None;
+                        let mut last_act_bump = Instant::now();
                         while !g_stop.load(Ordering::SeqCst) && !s_stop.load(Ordering::SeqCst) {
-                            match udp.recv_from(&mut pkt) {
+                            match audio_udp.recv_from(&mut pkt) {
                                 Ok((n, src)) if normalize_ip(src.ip()) == peer_ip && n > 12 && (pkt[1] & 0x7F) == 96 => {
                                     let ssrc = u32::from_be_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
                                     match pinned_ssrc {
                                         None => pinned_ssrc = Some(ssrc),
                                         Some(expected) if expected != ssrc => continue,
                                         _ => {}
+                                    }
+                                    if last_act_bump.elapsed() >= Duration::from_secs(1) {
+                                        act_ref.store(now_epoch_ms(), Ordering::Release);
+                                        last_act_bump = Instant::now();
                                     }
                                     let payload = &pkt[12..n];
                                     let even_len = payload.len() & !1;
@@ -1004,17 +1157,17 @@ fn handle_raop_rtsp_conn(
                                 Err(_) => break,
                             }
                         }
-                    });
+                    }));
                 }
 
-                if let Some(ctrl) = ctrl_udp {
+                {
                     let g_stop = Arc::clone(&global_stop);
                     let s_stop = Arc::clone(&new_stop);
-                    std::thread::spawn(move || {
-                        let _ = ctrl.set_read_timeout(Some(Duration::from_millis(200)));
+                    udp_workers.push(std::thread::spawn(move || {
+                        let _ = ctrl_udp.set_read_timeout(Some(Duration::from_millis(200)));
                         let mut buf = [0u8; 1024];
                         while !g_stop.load(Ordering::SeqCst) && !s_stop.load(Ordering::SeqCst) {
-                            match ctrl.recv_from(&mut buf) {
+                            match ctrl_udp.recv_from(&mut buf) {
                                 Ok((_n, src)) if normalize_ip(src.ip()) == peer_ip => {}
                                 Ok(_) => {}
                                 Err(ref e)
@@ -1023,17 +1176,17 @@ fn handle_raop_rtsp_conn(
                                 Err(_) => break,
                             }
                         }
-                    });
+                    }));
                 }
 
-                if let Some(timing) = timing_udp {
+                {
                     let g_stop = Arc::clone(&global_stop);
                     let s_stop = Arc::clone(&new_stop);
-                    std::thread::spawn(move || {
-                        let _ = timing.set_read_timeout(Some(Duration::from_millis(200)));
+                    udp_workers.push(std::thread::spawn(move || {
+                        let _ = timing_udp.set_read_timeout(Some(Duration::from_millis(200)));
                         let mut buf = [0u8; 256];
                         while !g_stop.load(Ordering::SeqCst) && !s_stop.load(Ordering::SeqCst) {
-                            match timing.recv_from(&mut buf) {
+                            match timing_udp.recv_from(&mut buf) {
                                 Ok((n, peer))
                                     if normalize_ip(peer.ip()) == peer_ip
                                         && n >= 32
@@ -1048,7 +1201,7 @@ fn handle_raop_rtsp_conn(
                                     resp[8..16].copy_from_slice(&buf[24..32]);
                                     resp[16..24].copy_from_slice(&now_ntp);
                                     resp[24..32].copy_from_slice(&now_ntp);
-                                    let _ = timing.send_to(&resp, peer);
+                                    let _ = timing_udp.send_to(&resp, peer);
                                 }
                                 Ok(_) => {}
                                 Err(ref e)
@@ -1057,7 +1210,7 @@ fn handle_raop_rtsp_conn(
                                 Err(_) => break,
                             }
                         }
-                    });
+                    }));
                 }
 
                 let transport_hdr = format!(
@@ -1208,9 +1361,7 @@ fn handle_raop_rtsp_conn(
         }
     }
 
-    if let Some(ref s) = setup_stop {
-        s.store(true, Ordering::SeqCst);
-    }
+    stop_and_join_workers(&mut setup_stop, &mut udp_workers);
 
     // Only stop shared AudioTrack and reset status if this connection still owns the active session
     let mut owned_released = false;

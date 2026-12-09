@@ -1,6 +1,5 @@
 package com.astryxtv.rustlauncher
 
-import android.Manifest
 import android.app.ActivityManager
 import android.app.NativeActivity
 import android.app.PendingIntent
@@ -12,26 +11,15 @@ import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import java.io.File
-import java.io.FileInputStream
-import java.net.Inet4Address
-import java.net.NetworkInterface
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.util.Locale
-import kotlin.math.sqrt
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.hardware.display.DisplayManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -45,16 +33,20 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.Settings
+import android.view.Display
 import android.view.KeyEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.View
-import android.view.Display
-import android.hardware.display.DisplayManager
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.security.MessageDigest
 import java.util.ArrayDeque
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
@@ -71,6 +63,7 @@ class RustLauncherActivity : NativeActivity() {
         private const val MAX_CAST_DEVICES = 32
         private const val MAX_RESOLVE_QUEUE = 64
         private const val MAX_TXT_ATTR_LEN = 128
+        private val CTRL_CHAR_RE = Regex("[\\u0000-\\u001F\\u007F]")
 
         init {
             try {
@@ -91,9 +84,11 @@ class RustLauncherActivity : NativeActivity() {
     private external fun nativeOnPackagesChanged()
     private external fun nativeOnPaused()
     private external fun nativeOnResumed()
+    private external fun nativeOnTrimMemory(level: Int)
 
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var packageReceiver: BroadcastReceiver? = null
+    @Volatile private var lastNetKey: String = ""
 
     private fun notifyStatusChanged() {
         try {
@@ -188,27 +183,27 @@ class RustLauncherActivity : NativeActivity() {
     }
 
     override fun onPause() {
-        rustStopVoiceSession()
         notifyPaused()
         super.onPause()
     }
 
     override fun onStop() {
-        rustStopVoiceSession()
         notifyPaused()
         super.onStop()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        try {
+            nativeOnTrimMemory(level)
+        } catch (_: UnsatisfiedLinkError) {
+        }
+    }
+
     override fun onDestroy() {
-        rustStopVoiceSession()
         rustStopAirPlayNsd()
         stopGoogleCastDiscovery()
         rustAirPlayAudioStop()
-        try {
-            ttsEngine?.shutdown()
-            ttsEngine = null
-        } catch (_: Throwable) {
-        }
         unregisterDisplayWatcher()
         unregisterPackageWatcher()
         unregisterNetworkWatcher()
@@ -226,11 +221,17 @@ class RustLauncherActivity : NativeActivity() {
             }
             val recv = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
+                    val act = intent?.action ?: return
+                    if ((act == Intent.ACTION_PACKAGE_ADDED || act == Intent.ACTION_PACKAGE_REMOVED) &&
+                        intent.getBooleanExtra(Intent.EXTRA_REPLACING, false)
+                    ) {
+                        return
+                    }
                     notifyPackagesChanged()
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                registerReceiver(recv, filter, Context.RECEIVER_EXPORTED)
+                registerReceiver(recv, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
                 registerReceiver(recv, filter)
@@ -255,15 +256,35 @@ class RustLauncherActivity : NativeActivity() {
             val req = NetworkRequest.Builder()
                 .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                 .build()
+            fun notifyIfNetChanged() {
+                val active = cm.activeNetwork
+                val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+                val conn = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                val wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+                val eth = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
+                val vpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                val key = "$conn:$wifi:$eth:$vpn"
+                if (key != lastNetKey) {
+                    lastNetKey = key
+                    notifyStatusChanged()
+                }
+            }
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
+                    lastNetKey = ""
                     notifyStatusChanged()
                 }
                 override fun onLost(network: Network) {
+                    lastNetKey = ""
                     notifyStatusChanged()
                 }
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                    notifyStatusChanged()
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        lastNetKey = ""
+                        notifyStatusChanged()
+                    } else {
+                        notifyIfNetChanged()
+                    }
                 }
             }
             cm.registerNetworkCallback(req, cb)
@@ -427,9 +448,6 @@ class RustLauncherActivity : NativeActivity() {
 
     private fun applyWindowDisplayMode() {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                window.colorMode = android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
-            }
             refreshDisplayCapabilities()
             val lp = window.attributes
             if (vrrEnabled && vrrSupported) {
@@ -555,10 +573,19 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustGetInstalledApps(): String {
         val pm = packageManager
+        val versionMap = try {
+            pm.getInstalledPackages(0).associate { it.packageName to (it.versionName ?: "") }
+        } catch (_: Throwable) {
+            emptyMap()
+        }
         val seen = LinkedHashMap<String, JSONObject>()
 
         fun collect(intent: Intent, isLeanback: Boolean) {
-            val resolved = pm.queryIntentActivities(intent, 0)
+            val resolved = try {
+                pm.queryIntentActivities(intent, 0)
+            } catch (_: Throwable) {
+                emptyList()
+            }
             for (ri in resolved) {
                 val ai = ri.activityInfo ?: continue
                 val pkg = ai.packageName ?: continue
@@ -570,13 +597,9 @@ class RustLauncherActivity : NativeActivity() {
                 } catch (_: Throwable) {
                     pkg
                 }
-                val appInfo = ai.applicationInfo
-                val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                val versionName = try {
-                    pm.getPackageInfo(pkg, 0).versionName ?: ""
-                } catch (_: Throwable) {
-                    ""
-                }
+                val flags = ai.applicationInfo?.flags ?: 0
+                val isSystem = (flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                val versionName = versionMap[pkg] ?: ""
 
                 val obj = JSONObject()
                 obj.put("packageName", pkg)
@@ -597,14 +620,19 @@ class RustLauncherActivity : NativeActivity() {
         return arr.toString()
     }
 
-    private fun loadHighestResAppDrawable(pkg: String): Drawable? {
+    private fun loadHighestResAppDrawable(pkg: String, targetSize: Int): Drawable? {
         val pm = packageManager
+        val reqDensity = if (targetSize <= 192) {
+            android.util.DisplayMetrics.DENSITY_XHIGH
+        } else {
+            android.util.DisplayMetrics.DENSITY_XXHIGH
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             try {
                 val la = getSystemService(Context.LAUNCHER_APPS_SERVICE) as? android.content.pm.LauncherApps
                 val actInfo = la?.getActivityList(pkg, android.os.Process.myUserHandle())?.firstOrNull()
                 if (actInfo != null) {
-                    val hi = actInfo.getIcon(android.util.DisplayMetrics.DENSITY_XXXHIGH)
+                    val hi = actInfo.getIcon(reqDensity)
                     if (hi != null) return hi
                 }
             } catch (_: Throwable) {
@@ -614,7 +642,7 @@ class RustLauncherActivity : NativeActivity() {
             val appInfo = pm.getApplicationInfo(pkg, 0)
             if (appInfo.icon != 0) {
                 val res = pm.getResourcesForApplication(appInfo)
-                val hi = res.getDrawableForDensity(appInfo.icon, android.util.DisplayMetrics.DENSITY_XXXHIGH, null)
+                val hi = res.getDrawableForDensity(appInfo.icon, reqDensity, null)
                 if (hi != null) return hi
             }
         } catch (_: Throwable) {
@@ -631,11 +659,13 @@ class RustLauncherActivity : NativeActivity() {
     }
 
     fun rustGetAppIconRgba(pkg: String, targetSize: Int): ByteArray? {
+        var bmp: Bitmap? = null
+        var tmp: Bitmap? = null
         return try {
-            val drawable: Drawable = loadHighestResAppDrawable(pkg) ?: return null
+            val size = targetSize.coerceIn(96, 512)
+            val drawable: Drawable = (loadHighestResAppDrawable(pkg, size) ?: return null).mutate()
 
-            val size = targetSize.coerceIn(128, 512)
-            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
 
             // Clean dark-glass circular backdrop so transparent/irregular icons never look cut off
@@ -646,22 +676,19 @@ class RustLauncherActivity : NativeActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
                 drawable is android.graphics.drawable.AdaptiveIconDrawable
             ) {
-                // Adaptive icons use a 108dp canvas with a 66dp circular safe zone;
-                // scale 1.25x centered so background fills edge-to-edge and logo sits cleanly inside!
                 val inset = -(size * 0.14f).roundToInt()
-                drawable.background?.let { bg ->
+                drawable.background?.mutate()?.let { bg ->
                     bg.setBounds(inset, inset, size - inset, size - inset)
                     bg.draw(canvas)
                 }
-                drawable.foreground?.let { fg ->
+                drawable.foreground?.mutate()?.let { fg ->
                     fg.setBounds(inset, inset, size - inset, size - inset)
                     fg.draw(canvas)
                 }
             } else {
-                // Render drawable to a temporary 1:1 bitmap to inspect whether corners are opaque or transparent
                 val iw = drawable.intrinsicWidth.takeIf { it > 0 } ?: size
                 val ih = drawable.intrinsicHeight.takeIf { it > 0 } ?: size
-                val tmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                tmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
                 val tmpCanvas = Canvas(tmp)
                 val fitScale = minOf(size.toFloat() / iw.toFloat(), size.toFloat() / ih.toFloat())
                 val fw = (iw * fitScale).roundToInt().coerceAtLeast(1)
@@ -672,10 +699,11 @@ class RustLauncherActivity : NativeActivity() {
                 val hqFlags = android.graphics.Paint.ANTI_ALIAS_FLAG or
                     android.graphics.Paint.FILTER_BITMAP_FLAG or
                     android.graphics.Paint.DITHER_FLAG
-                if (drawable is BitmapDrawable && drawable.bitmap != null) {
+                val srcBmp = (drawable as? BitmapDrawable)?.bitmap?.takeIf { !it.isRecycled }
+                if (srcBmp != null) {
                     val paint = android.graphics.Paint(hqFlags)
                     tmpCanvas.drawBitmap(
-                        drawable.bitmap,
+                        srcBmp,
                         null,
                         android.graphics.Rect(fl, ft, fl + fw, ft + fh),
                         paint
@@ -685,7 +713,6 @@ class RustLauncherActivity : NativeActivity() {
                     drawable.draw(tmpCanvas)
                 }
 
-                // Sample mid-edges so both square AND rounded-square icons (e.g. VyseTV) fill the circle cleanly
                 val mx = fl + fw / 2
                 val my = ft + fh / 2
                 val edgeInset = (size / 32).coerceAtLeast(4)
@@ -698,7 +725,6 @@ class RustLauncherActivity : NativeActivity() {
 
                 val paint = android.graphics.Paint(hqFlags)
                 if (opaqueEdges >= 3) {
-                    // Opaque square / rounded-square icon (TizenTube, VyseTV, Astryx TV): fill circle edge-to-edge
                     val cropScale = maxOf(size.toFloat() / fw.toFloat(), size.toFloat() / fh.toFloat()) * 1.12f
                     val dw = (fw * cropScale).roundToInt()
                     val dh = (fh * cropScale).roundToInt()
@@ -711,7 +737,6 @@ class RustLauncherActivity : NativeActivity() {
                         paint
                     )
                 } else {
-                    // Transparent/irregular logo (e.g. Play Store): center with comfortable 14% padding
                     val pad = (size * 0.14f).roundToInt()
                     canvas.drawBitmap(
                         tmp,
@@ -720,15 +745,16 @@ class RustLauncherActivity : NativeActivity() {
                         paint
                     )
                 }
-                tmp.recycle()
             }
 
             val buf = java.nio.ByteBuffer.allocate(size * size * 4)
             bmp.copyPixelsToBuffer(buf)
-            bmp.recycle()
             buf.array()
         } catch (_: Throwable) {
             null
+        } finally {
+            tmp?.recycle()
+            bmp?.recycle()
         }
     }
 
@@ -759,7 +785,13 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustOpenUrl(url: String): Boolean {
         return try {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            val parsed = Uri.parse(url.trim())
+            val scheme = parsed.scheme?.lowercase(Locale.US)
+            if ((scheme != "https" && scheme != "http") || parsed.host.isNullOrBlank()) {
+                return false
+            }
+            val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
@@ -795,18 +827,7 @@ class RustLauncherActivity : NativeActivity() {
         if (pkg == packageName) return "SELF"
         return try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            try {
-                val forceStop = ActivityManager::class.java
-                    .getMethod("forceStopPackage", String::class.java)
-                forceStop.invoke(am, pkg)
-                return "FORCED"
-            } catch (_: Throwable) {
-            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                try {
-                    am.killBackgroundProcesses(pkg)
-                } catch (_: Throwable) {
-                }
                 rustOpenAppInfo(pkg)
                 "SETTINGS"
             } else {
@@ -844,15 +865,17 @@ class RustLauncherActivity : NativeActivity() {
             while (ifaces != null && ifaces.hasMoreElements()) {
                 val iface = ifaces.nextElement()
                 if (!iface.isUp || iface.isLoopback) continue
-                val name = iface.name.lowercase()
+                val name = iface.name.lowercase(Locale.US)
                 if (name.contains("tun") || name.contains("ppp") || name.contains("nord")) continue
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
                     if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        val ip = addr.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
-                            return ip
+                        val b = addr.address
+                        val b0 = b[0].toInt() and 0xFF
+                        val b1 = b[1].toInt() and 0xFF
+                        if (b0 == 10 || (b0 == 192 && b1 == 168) || (b0 == 172 && b1 in 16..31)) {
+                            return addr.hostAddress ?: continue
                         }
                     }
                 }
@@ -920,7 +943,12 @@ class RustLauncherActivity : NativeActivity() {
                 return "ERR:Backup exceeds 512 KiB size limit"
             }
             val f = File(filesDir, "astryx_launcher_backup.json")
-            f.writeText(json)
+            val tmp = File(filesDir, "astryx_launcher_backup.json.tmp")
+            tmp.writeText(json)
+            if (!tmp.renameTo(f)) {
+                f.writeText(json)
+                tmp.delete()
+            }
             f.absolutePath
         } catch (t: Throwable) {
             "ERR:${t.message ?: "export failed"}"
@@ -950,18 +978,21 @@ class RustLauncherActivity : NativeActivity() {
     }
 
     fun rustOpenHomeSettings(): Boolean {
-        val candidates = mutableListOf<Intent>()
-        candidates.add(Intent(Settings.ACTION_HOME_SETTINGS))
-        candidates.add(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             try {
                 val rm = getSystemService(RoleManager::class.java)
-                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME)) {
-                    candidates.add(rm.createRequestRoleIntent(RoleManager.ROLE_HOME))
+                if (rm != null && rm.isRoleAvailable(RoleManager.ROLE_HOME) && !rm.isRoleHeld(RoleManager.ROLE_HOME)) {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_HOME), 902)
+                    return true
                 }
             } catch (_: Throwable) {
             }
         }
+        val candidates = listOf(
+            Intent(Settings.ACTION_HOME_SETTINGS),
+            Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS),
+        )
         val pm = packageManager
         for (intent in candidates) {
             try {
@@ -1037,19 +1068,19 @@ class RustLauncherActivity : NativeActivity() {
     fun rustClearRam(): Int {
         return try {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-            val pm = packageManager
-            val packages = pm.getInstalledApplications(0)
-            for (app in packages) {
-                val pkg = app.packageName ?: continue
-                if (pkg == packageName) continue
-                // Never kill active VPN services
-                if (pkg.contains("vpn", ignoreCase = true)) continue
-                try {
-                    am.killBackgroundProcesses(pkg)
-                } catch (_: Throwable) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val packages = packageManager.getInstalledApplications(0)
+                for (app in packages) {
+                    val pkg = app.packageName ?: continue
+                    if (pkg == packageName) continue
+                    // Never kill active VPN services
+                    if (pkg.contains("vpn", ignoreCase = true)) continue
+                    try {
+                        am.killBackgroundProcesses(pkg)
+                    } catch (_: Throwable) {
+                    }
                 }
             }
-            Runtime.getRuntime().gc()
             val mi = ActivityManager.MemoryInfo()
             am.getMemoryInfo(mi)
             (mi.availMem / (1024L * 1024L)).toInt()
@@ -1078,15 +1109,65 @@ class RustLauncherActivity : NativeActivity() {
         return cacheDir.absolutePath
     }
 
+    private fun signingCertDigests(pkgInfo: android.content.pm.PackageInfo?): Set<String> {
+        if (pkgInfo == null) return emptySet()
+        val sigs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val si = pkgInfo.signingInfo ?: return emptySet()
+            if (si.hasMultipleSigners()) si.apkContentsSigners else si.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            pkgInfo.signatures
+        } ?: return emptySet()
+        val md = MessageDigest.getInstance("SHA-256")
+        return sigs.map { sig ->
+            md.reset()
+            md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) }
+        }.toSet()
+    }
+
+    private fun verifyApkMatchesCurrentApp(apkFile: File): String? {
+        return try {
+            val pm = packageManager
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                PackageManager.GET_SIGNING_CERTIFICATES
+            } else {
+                @Suppress("DEPRECATION")
+                PackageManager.GET_SIGNATURES
+            }
+            @Suppress("DEPRECATION")
+            val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+                ?: return "Invalid APK archive"
+            if (archiveInfo.packageName != packageName) {
+                return "APK package mismatch (${archiveInfo.packageName})"
+            }
+            @Suppress("DEPRECATION")
+            val installedInfo = pm.getPackageInfo(packageName, flags)
+            val installedCerts = signingCertDigests(installedInfo)
+            val archiveCerts = signingCertDigests(archiveInfo)
+            if (installedCerts.isEmpty() || archiveCerts.isEmpty() || installedCerts.intersect(archiveCerts).isEmpty()) {
+                return "APK signing certificate does not match installed app"
+            }
+            null
+        } catch (t: Throwable) {
+            "APK verification failed: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+
     fun rustInstallApk(apkPath: String): String {
         return try {
             val file = File(apkPath).canonicalFile
             val cachePrefix = cacheDir.canonicalFile.path + File.separator
+            val apkSize = if (file.isFile) file.length() else -1L
             if (!file.path.startsWith(cachePrefix)) {
                 return "ERR:Refused APK outside app cache directory"
             }
-            if (!file.exists() || file.length() < 100_000L) {
+            if (apkSize < 100_000L || apkSize > 120L * 1024L * 1024L) {
                 return "ERR:Downloaded APK file is missing or incomplete"
+            }
+            val verifyErr = verifyApkMatchesCurrentApp(file)
+            if (verifyErr != null) {
+                file.delete()
+                return "ERR:$verifyErr"
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                 val permIntent = Intent(
@@ -1103,13 +1184,13 @@ class RustLauncherActivity : NativeActivity() {
             val installer = packageManager.packageInstaller
             val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
             params.setAppPackageName(packageName)
-            params.setSize(file.length())
+            params.setSize(apkSize)
             val sessionId = installer.createSession(params)
             var session: PackageInstaller.Session? = null
             var committed = false
             try {
                 session = installer.openSession(sessionId)
-                session.openWrite("astryx_update", 0, file.length()).use { out ->
+                session.openWrite("astryx_update", 0, apkSize).use { out ->
                     FileInputStream(file).use { input ->
                         val buf = ByteArray(65_536)
                         while (true) {
@@ -1121,7 +1202,9 @@ class RustLauncherActivity : NativeActivity() {
                     session.fsync(out)
                 }
 
-                val callbackIntent = Intent(this, UpdateInstallReceiver::class.java)
+                val callbackIntent = Intent(this, UpdateInstallReceiver::class.java).apply {
+                    action = UpdateInstallReceiver.ACTION_INSTALL_STATUS
+                }
                 val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
                 } else {
@@ -1137,6 +1220,10 @@ class RustLauncherActivity : NativeActivity() {
                         session?.abandon()
                     } catch (_: Throwable) {
                     }
+                    try {
+                        installer.abandonSession(sessionId)
+                    } catch (_: Throwable) {
+                    }
                 }
                 try {
                     session?.close()
@@ -1149,417 +1236,6 @@ class RustLauncherActivity : NativeActivity() {
     }
 
     // =========================================================================
-    // Native Gemini Voice Capture (16kHz PCM -> WAV + VAD) & Expressive Audio Playback
-    // =========================================================================
-
-    @Volatile private var isRecordingVoice = false
-    @Volatile private var voiceAutoStopped = false
-    @Volatile private var currentMicLevel = 0f
-    @Volatile private var recordedWavBytes: ByteArray = ByteArray(0)
-    @Volatile private var recordThread: Thread? = null
-
-    @Volatile private var isPlayingSpeech = false
-    @Volatile private var stopSpeechRequested = false
-    @Volatile private var currentSpeakLevel = 0f
-    @Volatile private var activeAudioTrack: AudioTrack? = null
-    @Volatile private var ttsEngine: TextToSpeech? = null
-    @Volatile private var ttsReady = false
-
-    private fun ensureTts() {
-        if (ttsEngine != null) return
-        runOnUiThread {
-            try {
-                if (ttsEngine == null) {
-                    ttsEngine = TextToSpeech(applicationContext) { status ->
-                        if (status == TextToSpeech.SUCCESS) {
-                            ttsEngine?.language = Locale.UK
-                            ttsEngine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                                override fun onStart(utteranceId: String?) {
-                                    isPlayingSpeech = true
-                                    currentSpeakLevel = 0.55f
-                                }
-                                override fun onDone(utteranceId: String?) {
-                                    isPlayingSpeech = false
-                                    currentSpeakLevel = 0f
-                                }
-                                @Deprecated("Deprecated in Java")
-                                override fun onError(utteranceId: String?) {
-                                    isPlayingSpeech = false
-                                    currentSpeakLevel = 0f
-                                }
-                            })
-                            ttsReady = true
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    fun rustStartVoiceRecording(): String {
-        return try {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                runOnUiThread {
-                    try {
-                        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 901)
-                    } catch (_: Throwable) {
-                    }
-                }
-                return "NEED_MIC_PERMISSION"
-            }
-            rustStopSpeaking()
-            if (isRecordingVoice) {
-                return "OK"
-            }
-
-            val sampleRate = 16_000
-            val minBuf = AudioRecord.getMinBufferSize(
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT
-            ).coerceAtLeast(3200)
-
-            var recorder: AudioRecord? = null
-            val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.DEFAULT
-            )
-            for (src in sources) {
-                try {
-                    val r = AudioRecord(
-                        src,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf * 2
-                    )
-                    if (r.state == AudioRecord.STATE_INITIALIZED) {
-                        recorder = r
-                        break
-                    } else {
-                        r.release()
-                    }
-                } catch (_: Throwable) {
-                }
-            }
-            val rec = recorder ?: return "ERR:No microphone found (connect BT mic/earbuds or use Phone Companion)"
-
-            // Route Bluetooth headset/remote SCO mic if available
-            val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            var scoStarted = false
-            try {
-                if (am != null && am.isBluetoothScoAvailableOffCall && !am.isBluetoothScoOn) {
-                    @Suppress("DEPRECATION")
-                    am.startBluetoothSco()
-                    @Suppress("DEPRECATION")
-                    am.isBluetoothScoOn = true
-                    scoStarted = true
-                }
-            } catch (_: Throwable) {
-            }
-
-            recordedWavBytes = ByteArray(0)
-            voiceAutoStopped = false
-            currentMicLevel = 0f
-            isRecordingVoice = true
-
-            recordThread = Thread {
-                val pcmOut = ByteArrayOutputStream(sampleRate * 2 * 8)
-                val shortBuf = ShortArray(1024)
-                val byteChunk = ByteArray(2048)
-                var heardSpeech = false
-                var speechFrames = 0
-                var silenceSince = 0L
-                val startedAt = System.currentTimeMillis()
-
-                try {
-                    rec.startRecording()
-                    while (isRecordingVoice) {
-                        val n = rec.read(shortBuf, 0, shortBuf.size)
-                        if (n > 0) {
-                            var sumSq = 0.0
-                            for (i in 0 until n) {
-                                val s = shortBuf[i].toInt()
-                                byteChunk[i * 2] = (s and 0xFF).toByte()
-                                byteChunk[i * 2 + 1] = ((s shr 8) and 0xFF).toByte()
-                                val norm = s / 32768.0
-                                sumSq += norm * norm
-                            }
-                            pcmOut.write(byteChunk, 0, n * 2)
-
-                            val rms = sqrt(sumSq / n).toFloat()
-                            val boosted = (rms * 5.2f).coerceIn(0f, 1f)
-                            currentMicLevel = currentMicLevel * 0.55f + boosted * 0.45f
-
-                            val now = System.currentTimeMillis()
-                            if (boosted > 0.11f) {
-                                speechFrames++
-                                if (speechFrames >= 4) {
-                                    heardSpeech = true
-                                }
-                                silenceSince = 0L
-                            } else if (heardSpeech) {
-                                if (silenceSince == 0L) {
-                                    silenceSince = now
-                                } else if (now - silenceSince >= 1250L) {
-                                    voiceAutoStopped = true
-                                    isRecordingVoice = false
-                                    break
-                                }
-                            }
-                            if (now - startedAt >= 12_000L) {
-                                voiceAutoStopped = true
-                                isRecordingVoice = false
-                                break
-                            }
-                        } else {
-                            Thread.sleep(15)
-                        }
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    currentMicLevel = 0f
-                    isRecordingVoice = false
-                    try {
-                        rec.stop()
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        rec.release()
-                    } catch (_: Throwable) {
-                    }
-                    if (scoStarted) {
-                        try {
-                            @Suppress("DEPRECATION")
-                            am?.isBluetoothScoOn = false
-                            @Suppress("DEPRECATION")
-                            am?.stopBluetoothSco()
-                        } catch (_: Throwable) {
-                        }
-                    }
-                    val pcm = pcmOut.toByteArray()
-                    if (pcm.size >= 1600) {
-                        recordedWavBytes = wrapPcmAsWav(pcm, sampleRate, 1, 16)
-                    }
-                }
-            }.apply {
-                name = "astryx-voice-rec"
-                isDaemon = true
-                start()
-            }
-            ensureTts()
-            "OK"
-        } catch (t: Throwable) {
-            isRecordingVoice = false
-            "ERR:${t.message ?: t.javaClass.simpleName}"
-        }
-    }
-
-    fun rustStopVoiceRecording(): ByteArray {
-        isRecordingVoice = false
-        try {
-            recordThread?.join(600)
-        } catch (_: Throwable) {
-        }
-        recordThread = null
-        currentMicLevel = 0f
-        voiceAutoStopped = false
-        val out = recordedWavBytes
-        recordedWavBytes = ByteArray(0)
-        return out
-    }
-
-    fun rustIsVoiceRecording(): Boolean = isRecordingVoice
-
-    fun rustIsVoiceAutoStopped(): Boolean = voiceAutoStopped
-
-    fun rustGetVoiceLevel(): Float = currentMicLevel
-
-    private fun wrapPcmAsWav(pcm: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
-        val byteRate = sampleRate * channels * (bitsPerSample / 8)
-        val blockAlign = (channels * (bitsPerSample / 8)).toShort()
-        val out = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
-        out.put("RIFF".toByteArray(Charsets.US_ASCII))
-        out.putInt(36 + pcm.size)
-        out.put("WAVE".toByteArray(Charsets.US_ASCII))
-        out.put("fmt ".toByteArray(Charsets.US_ASCII))
-        out.putInt(16)
-        out.putShort(1) // PCM
-        out.putShort(channels.toShort())
-        out.putInt(sampleRate)
-        out.putInt(byteRate)
-        out.putShort(blockAlign)
-        out.putShort(bitsPerSample.toShort())
-        out.put("data".toByteArray(Charsets.US_ASCII))
-        out.putInt(pcm.size)
-        out.put(pcm)
-        return out.array()
-    }
-
-    fun rustPlayWavBytes(wav: ByteArray): Boolean {
-        if (wav.size < 48) return false
-        return try {
-            rustStopSpeaking()
-            val bb = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
-            if (wav[0] != 'R'.code.toByte() || wav[1] != 'I'.code.toByte()) return false
-            var pos = 12
-            var sampleRate = 24_000
-            var channels = 1
-            var dataStart = -1
-            var dataLen = 0
-            while (pos + 8 <= wav.size) {
-                val c0 = wav[pos].toInt().toChar()
-                val c1 = wav[pos + 1].toInt().toChar()
-                val c2 = wav[pos + 2].toInt().toChar()
-                val c3 = wav[pos + 3].toInt().toChar()
-                val chunkSizeU = bb.getInt(pos + 4).toLong() and 0xFFFF_FFFFL
-                val chunkDataLong = pos.toLong() + 8L
-                val wavSizeLong = wav.size.toLong()
-                if (chunkDataLong > wavSizeLong) break
-                val chunkData = chunkDataLong.toInt()
-                if (c0 == 'f' && c1 == 'm' && c2 == 't' && c3 == ' ' && chunkDataLong + 16L <= wavSizeLong) {
-                    channels = bb.getShort(chunkData + 2).toInt().coerceIn(1, 2)
-                    sampleRate = bb.getInt(chunkData + 4).coerceIn(8_000, 48_000)
-                } else if (c0 == 'd' && c1 == 'a' && c2 == 't' && c3 == 'a') {
-                    dataStart = chunkData
-                    val avail = (wavSizeLong - chunkDataLong).coerceAtLeast(0L)
-                    dataLen = minOf(chunkSizeU, avail).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    break
-                }
-                val nextPos = chunkDataLong + chunkSizeU + (chunkSizeU and 1L)
-                if (nextPos <= pos.toLong() || nextPos > wavSizeLong) break
-                pos = nextPos.toInt()
-            }
-            if (dataStart < 0 || dataLen <= 0) return false
-
-            val chMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
-            val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
-                .coerceAtLeast(4096)
-
-            val track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(chMask)
-                        .build()
-                )
-                .setBufferSizeInBytes(minBuf * 2)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-
-            activeAudioTrack = track
-            stopSpeechRequested = false
-            isPlayingSpeech = true
-
-            Thread {
-                try {
-                    track.play()
-                    var offset = dataStart
-                    val end = dataStart + dataLen
-                    val step = 2048
-                    while (offset < end && !stopSpeechRequested) {
-                        val n = (end - offset).coerceAtMost(step)
-                        var sumSq = 0.0
-                        val samples = n / 2
-                        if (samples > 0) {
-                            for (i in 0 until samples) {
-                                val lo = wav[offset + i * 2].toInt() and 0xFF
-                                val hi = wav[offset + i * 2 + 1].toInt()
-                                val s = ((hi shl 8) or lo).toShort().toInt()
-                                val norm = s / 32768.0
-                                sumSq += norm * norm
-                            }
-                            val rms = sqrt(sumSq / samples).toFloat()
-                            currentSpeakLevel = currentSpeakLevel * 0.5f + (rms * 4.2f).coerceIn(0.08f, 1f) * 0.5f
-                        }
-                        val written = track.write(wav, offset, n)
-                        if (written <= 0) break
-                        offset += written
-                    }
-                } catch (_: Throwable) {
-                } finally {
-                    currentSpeakLevel = 0f
-                    isPlayingSpeech = false
-                    try {
-                        track.stop()
-                    } catch (_: Throwable) {
-                    }
-                    try {
-                        track.release()
-                    } catch (_: Throwable) {
-                    }
-                    if (activeAudioTrack === track) {
-                        activeAudioTrack = null
-                    }
-                }
-            }.apply {
-                name = "astryx-tts-play"
-                isDaemon = true
-                start()
-            }
-            true
-        } catch (_: Throwable) {
-            isPlayingSpeech = false
-            currentSpeakLevel = 0f
-            false
-        }
-    }
-
-    fun rustSpeakFallbackTts(text: String) {
-        ensureTts()
-        runOnUiThread {
-            try {
-                if (ttsReady) {
-                    ttsEngine?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "gemini_reply")
-                }
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    fun rustStopSpeaking() {
-        stopSpeechRequested = true
-        isPlayingSpeech = false
-        currentSpeakLevel = 0f
-        try {
-            activeAudioTrack?.pause()
-            activeAudioTrack?.flush()
-            activeAudioTrack?.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            ttsEngine?.stop()
-        } catch (_: Throwable) {
-        }
-    }
-
-    fun rustStopVoiceSession() {
-        isRecordingVoice = false
-        rustStopSpeaking()
-    }
-
-    fun rustIsSpeaking(): Boolean = isPlayingSpeech
-
-    fun rustGetSpeakLevel(): Float {
-        if (!isPlayingSpeech) return 0f
-        // If using system TTS fallback where PCM isn't directly sampled, synthesize smooth speech cadence
-        if (activeAudioTrack == null) {
-            val t = System.currentTimeMillis() / 110.0
-            return (0.35 + 0.35 * kotlin.math.sin(t) * kotlin.math.cos(t * 1.7)).toFloat().coerceIn(0.1f, 0.85f)
-        }
-        return currentSpeakLevel
-    }
-
-    // =========================================================================
     // AirPlay (NSD/mDNS + RAOP AudioTrack) & Google Cast Discovery / Launcher
     // =========================================================================
 
@@ -1567,6 +1243,7 @@ class RustLauncherActivity : NativeActivity() {
         getSystemService(Context.NSD_SERVICE) as? NsdManager
     }
     private val airPlayNsdLock = Any()
+    private val castDiscLock = Any()
     private var airPlayVideoRegListener: NsdManager.RegistrationListener? = null
     private var airPlayAudioRegListener: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -1648,7 +1325,15 @@ class RustLauncherActivity : NativeActivity() {
                 }
                 val audioListener = object : NsdManager.RegistrationListener {
                     override fun onServiceRegistered(info: NsdServiceInfo) {}
-                    override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
+                    override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
+                        synchronized(airPlayNsdLock) {
+                            if (airPlayAudioRegListener === this) {
+                                airPlayAudioRegListener = null
+                                multicastLock?.let { l -> runCatching { if (l.isHeld) l.release() } }
+                                multicastLock = null
+                            }
+                        }
+                    }
                     override fun onServiceUnregistered(info: NsdServiceInfo) {}
                     override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
                 }
@@ -1656,6 +1341,9 @@ class RustLauncherActivity : NativeActivity() {
                 mgr.registerService(audioInfo, NsdManager.PROTOCOL_DNS_SD, audioListener)
                 true
             } catch (_: Throwable) {
+                airPlayAudioRegListener = null
+                multicastLock?.let { l -> runCatching { if (l.isHeld) l.release() } }
+                multicastLock = null
                 false
             }
         }
@@ -1691,19 +1379,24 @@ class RustLauncherActivity : NativeActivity() {
     }
 
     private fun stopGoogleCastDiscovery() {
-        val mgr = nsdManager
-        googleCastDiscListener?.let { listener ->
-            try {
-                mgr?.stopServiceDiscovery(listener)
-            } catch (_: Throwable) {
+        synchronized(castDiscLock) {
+            val mgr = nsdManager
+            googleCastDiscListener?.let { listener ->
+                try {
+                    mgr?.stopServiceDiscovery(listener)
+                } catch (_: Throwable) {
+                }
             }
+            googleCastDiscListener = null
         }
-        googleCastDiscListener = null
         synchronized(resolveLock) {
             resolveQueue.clear()
             isResolvingCast = false
         }
     }
+
+    private fun cleanNsdName(raw: String?): String =
+        raw?.replace(CTRL_CHAR_RE, " ")?.trim()?.take(MAX_TXT_ATTR_LEN) ?: "Google Cast Device"
 
     private fun processNextCastResolve() {
         val mgr = nsdManager ?: return
@@ -1730,18 +1423,14 @@ class RustLauncherActivity : NativeActivity() {
                         fun attr(k: String): String {
                             val b = attrs[k] ?: return ""
                             return String(b, Charsets.UTF_8)
-                                .replace(Regex("[\\u0000-\\u001F\\u007F]"), " ")
+                                .replace(CTRL_CHAR_RE, " ")
                                 .trim()
                                 .take(MAX_TXT_ATTR_LEN)
                         }
                         @Suppress("DEPRECATION")
                         val ip = (resolved.host?.hostAddress ?: "").take(64)
                         val localIp = rustGetLocalIp()
-                        val rawName = resolved.serviceName
-                            ?.replace(Regex("[\\u0000-\\u001F\\u007F]"), " ")
-                            ?.trim()
-                            ?.take(MAX_TXT_ATTR_LEN)
-                            ?: "Google Cast Device"
+                        val rawName = cleanNsdName(resolved.serviceName)
                         val name = attr("fn").ifEmpty { rawName }
                         val model = attr("md").ifEmpty { "Chromecast" }
                         val status = attr("rs")
@@ -1790,7 +1479,7 @@ class RustLauncherActivity : NativeActivity() {
                     processNextCastResolve()
                 }
                 override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                    val prefix = "${serviceInfo.serviceName}@"
+                    val prefix = "${cleanNsdName(serviceInfo.serviceName)}@"
                     discoveredCastDevices.keys.filter { it.startsWith(prefix) }.forEach {
                         discoveredCastDevices.remove(it)
                     }
@@ -1987,10 +1676,11 @@ class RustLauncherActivity : NativeActivity() {
                 } catch (_: Throwable) {
                 }
             }
+            var track: AudioTrack? = null
             return try {
                 val minBuf = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT)
                     .coerceAtLeast(8192)
-                val track = AudioTrack.Builder()
+                track = AudioTrack.Builder()
                     .setAudioAttributes(
                         AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -2011,6 +1701,7 @@ class RustLauncherActivity : NativeActivity() {
                 airPlayAudioTrack = track
                 true
             } catch (_: Throwable) {
+                runCatching { track?.release() }
                 false
             }
         }
@@ -2018,47 +1709,52 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustAirPlayAudioWrite(pcmLe: ByteArray): Int {
         if (pcmLe.isEmpty()) return 0
-        val track = synchronized(airPlayAudioLock) { airPlayAudioTrack } ?: return 0
-        return try {
-            track.write(pcmLe, 0, pcmLe.size)
-        } catch (_: Throwable) {
-            -1
+        synchronized(airPlayAudioLock) {
+            val track = airPlayAudioTrack ?: return 0
+            return try {
+                track.write(pcmLe, 0, pcmLe.size, AudioTrack.WRITE_NON_BLOCKING)
+            } catch (_: Throwable) {
+                -1
+            }
         }
     }
 
     fun rustAirPlayAudioSetVolume(gain: Float) {
-        val track = synchronized(airPlayAudioLock) { airPlayAudioTrack } ?: return
-        try {
-            track.setVolume(gain.coerceIn(0f, 1f))
-        } catch (_: Throwable) {
+        synchronized(airPlayAudioLock) {
+            val track = airPlayAudioTrack ?: return
+            try {
+                track.setVolume(gain.coerceIn(0f, 1f))
+            } catch (_: Throwable) {
+            }
         }
     }
 
     fun rustAirPlayAudioFlush() {
-        val track = synchronized(airPlayAudioLock) { airPlayAudioTrack } ?: return
-        try {
-            track.pause()
-            track.flush()
-            track.play()
-        } catch (_: Throwable) {
+        synchronized(airPlayAudioLock) {
+            val track = airPlayAudioTrack ?: return
+            try {
+                track.pause()
+                track.flush()
+                track.play()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     fun rustAirPlayAudioStop() {
-        val track = synchronized(airPlayAudioLock) {
-            val t = airPlayAudioTrack
+        synchronized(airPlayAudioLock) {
+            val track = airPlayAudioTrack ?: return
             airPlayAudioTrack = null
-            t
-        } ?: return
-        try {
-            track.pause()
-            track.flush()
-            track.stop()
-        } catch (_: Throwable) {
-        }
-        try {
-            track.release()
-        } catch (_: Throwable) {
+            try {
+                track.pause()
+                track.flush()
+                track.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                track.release()
+            } catch (_: Throwable) {
+            }
         }
     }
 }

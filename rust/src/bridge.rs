@@ -29,7 +29,7 @@ pub struct TvSystemStatus {
 }
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::OnceLock;
 
 static ANDROID_HANDLES: OnceLock<(usize, usize)> = OnceLock::new();
@@ -40,6 +40,7 @@ static HOME_PRESSED: AtomicBool = AtomicBool::new(false);
 static STATUS_REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PACKAGES_CHANGED: AtomicBool = AtomicBool::new(false);
 static IS_PAUSED: AtomicBool = AtomicBool::new(false);
+static TRIM_MEMORY_LEVEL: AtomicI32 = AtomicI32::new(0);
 
 pub fn init(vm_ptr: *mut c_void, activity_ptr: *mut c_void) {
     let _ = ANDROID_HANDLES.set((vm_ptr as usize, activity_ptr as usize));
@@ -71,6 +72,10 @@ pub fn take_status_refresh_requested() -> bool {
 
 pub fn take_packages_changed() -> bool {
     PACKAGES_CHANGED.swap(false, Ordering::SeqCst)
+}
+
+pub fn take_trim_memory_level() -> i32 {
+    TRIM_MEMORY_LEVEL.swap(0, Ordering::SeqCst)
 }
 
 #[no_mangle]
@@ -151,6 +156,18 @@ pub extern "system" fn Java_com_astryxtv_rustlauncher_RustLauncherActivity_nativ
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_astryxtv_rustlauncher_RustLauncherActivity_nativeOnTrimMemory(
+    _env: jni::JNIEnv,
+    _obj: JObject,
+    level: jni::sys::jint,
+) {
+    TRIM_MEMORY_LEVEL.fetch_max(level, Ordering::SeqCst);
+    if let Some(ctx) = EGUI_CTX.get() {
+        ctx.request_repaint();
+    }
+}
+
 fn with_activity<F, R>(f: F) -> Option<R>
 where
     F: FnOnce(&mut jni::JNIEnv, &JObject) -> Option<R>,
@@ -194,7 +211,7 @@ pub fn get_installed_apps() -> Vec<TvAppInfo> {
 }
 
 pub fn get_app_icon_circular(pkg: &str, size: usize) -> Option<ColorImage> {
-    let size = size.clamp(128, 512);
+    let size = size.clamp(96, 512);
     let mut rgba_bytes = with_activity(|env, act| {
         let jpkg = env.new_string(pkg).ok()?;
         let obj = env
@@ -614,118 +631,6 @@ pub fn install_apk(apk_path: &str) -> String {
         Some(s)
     })
     .unwrap_or_else(|| "ERR:Android JNI bridge unavailable".to_string())
-}
-
-pub fn start_voice_recording() -> String {
-    with_activity(|env, act| {
-        let val = env
-            .call_method(act, "rustStartVoiceRecording", "()Ljava/lang/String;", &[])
-            .ok()?
-            .l()
-            .ok()?;
-        let s: String = env.get_string(&JString::from(val)).ok()?.into();
-        Some(s)
-    })
-    .unwrap_or_else(|| "ERR:JNI unavailable".to_string())
-}
-
-pub fn stop_voice_recording() -> Vec<u8> {
-    with_activity(|env, act| {
-        let val = env
-            .call_method(act, "rustStopVoiceRecording", "()[B", &[])
-            .ok()?
-            .l()
-            .ok()?;
-        if val.is_null() {
-            return Some(Vec::new());
-        }
-        env.convert_byte_array(JByteArray::from(val)).ok()
-    })
-    .unwrap_or_default()
-}
-
-pub fn is_voice_recording() -> bool {
-    with_activity(|env, act| {
-        env.call_method(act, "rustIsVoiceRecording", "()Z", &[])
-            .ok()?
-            .z()
-            .ok()
-    })
-    .unwrap_or(false)
-}
-
-pub fn is_voice_auto_stopped() -> bool {
-    with_activity(|env, act| {
-        env.call_method(act, "rustIsVoiceAutoStopped", "()Z", &[])
-            .ok()?
-            .z()
-            .ok()
-    })
-    .unwrap_or(false)
-}
-
-pub fn get_voice_level() -> f32 {
-    with_activity(|env, act| {
-        env.call_method(act, "rustGetVoiceLevel", "()F", &[])
-            .ok()?
-            .f()
-            .ok()
-    })
-    .unwrap_or(0.0)
-}
-
-pub fn play_wav_bytes(wav: &[u8]) -> bool {
-    if wav.is_empty() {
-        return false;
-    }
-    with_activity(|env, act| {
-        let jbytes = env.byte_array_from_slice(wav).ok()?;
-        env.call_method(act, "rustPlayWavBytes", "([B)Z", &[JValue::Object(&jbytes)])
-            .ok()?
-            .z()
-            .ok()
-    })
-    .unwrap_or(false)
-}
-
-pub fn speak_fallback_tts(text: &str) {
-    let _ = with_activity(|env, act| {
-        let jtxt = env.new_string(text).ok()?;
-        let _ = env.call_method(
-            act,
-            "rustSpeakFallbackTts",
-            "(Ljava/lang/String;)V",
-            &[JValue::Object(&jtxt)],
-        );
-        Some(())
-    });
-}
-
-pub fn stop_speaking() {
-    let _ = with_activity(|env, act| {
-        let _ = env.call_method(act, "rustStopSpeaking", "()V", &[]);
-        Some(())
-    });
-}
-
-pub fn is_speaking() -> bool {
-    with_activity(|env, act| {
-        env.call_method(act, "rustIsSpeaking", "()Z", &[])
-            .ok()?
-            .z()
-            .ok()
-    })
-    .unwrap_or(false)
-}
-
-pub fn get_speak_level() -> f32 {
-    with_activity(|env, act| {
-        env.call_method(act, "rustGetSpeakLevel", "()F", &[])
-            .ok()?
-            .f()
-            .ok()
-    })
-    .unwrap_or(0.0)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

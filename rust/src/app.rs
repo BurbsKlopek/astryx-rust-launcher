@@ -1,7 +1,5 @@
-use crate::a2ui::{A2uiEngine, SAMPLE_A2UI_PAYLOAD};
 use crate::airplay::{AirPlayController, AIRPLAY_AUDIO_PORT};
 use crate::bridge::{self, CastEnvironmentInfo, CastPlaybackSnapshot, TvAppInfo, TvSystemStatus};
-use crate::gemini;
 use crate::theme::{
     AppFolder, AstryxThemeId, FocusAnimStyle, IconSize, LauncherConfig, LayoutStyle,
     ScreensaverStyle, SettingsViewMode, SortOrder, StartupMode, WeatherScene, ACCENT_PRESETS,
@@ -52,11 +50,6 @@ enum BgMsg {
     UpdateChecked(UpdateCheckOutcome, bool), // (outcome, silent)
     UpdateDownloadProgress(u64, u64),
     UpdateDownloadDone(Result<String, String>),
-    GeminiReplied {
-        is_web: bool,
-        result: Result<gemini::GeminiReply, String>,
-    },
-    GeminiA2uiReady(Result<String, String>),
     CastEnvLoaded(CastEnvironmentInfo),
     CastPlaybackLoaded(CastPlaybackSnapshot),
 }
@@ -85,7 +78,7 @@ enum UpdaterState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FocusTarget {
-    Dock(usize), // 0:Wifi, 1:Vpn, 2:Search, 3:Theme, 4:A2UI, 5:Refresh, 6:Settings
+    Dock(usize), // 0:Wifi, 1:Vpn, 2:Search, [8:Cast], 3:Theme, 5:Refresh, 6:Settings
     Weather,
     Fav(usize),
     App(usize),
@@ -109,9 +102,6 @@ enum ActiveModal {
     Backup,
     StartupOptions,
     Search,
-    Gemini,
-    GeminiSettings,
-    A2ui,
     AppContext(String), // package_name
     RenameApp(String),  // package_name
     SettingsQuickMenu,
@@ -120,7 +110,7 @@ enum ActiveModal {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsZone {
-    Ribbon,   // Top Cinema Ribbon: 0..5 category tabs, 5 = Close button
+    Ribbon,   // Top Cinema Ribbon: 0..4 category tabs, 4 = Close button
     List,     // Left 60% settings list
     QuickBar, // Bottom-right Android TV shortcuts (0..4) & Boost RAM (4)
 }
@@ -151,18 +141,7 @@ pub struct AstryxTvApp {
     pending_wallpaper_reload: bool,
     pending_custom_wallpaper: Option<String>,
     shader_wallpapers: Arc<Mutex<crate::shader_wallpapers::ShaderWallpaperRenderer>>,
-
-    // A2UI & Gemini AI (Voice-First by default)
-    a2ui: A2uiEngine,
-    a2ui_input: String,
-    a2ui_feedback: String,
-    gemini_prompt: String,
-    gemini_reply: String,
-    gemini_last_id: Option<String>,
-    gemini_web_last_id: Option<String>,
-    gemini_busy: bool,
-    gemini_text_mode: bool,
-    gemini_listening: bool,
+    was_paused: bool,
 
     // AirPlay, Phone Companion & Google Cast
     airplay: AirPlayController,
@@ -340,16 +319,7 @@ impl AstryxTvApp {
             shader_wallpapers: Arc::new(Mutex::new(
                 crate::shader_wallpapers::ShaderWallpaperRenderer::new(),
             )),
-            a2ui: A2uiEngine::default(),
-            a2ui_input: SAMPLE_A2UI_PAYLOAD.to_string(),
-            a2ui_feedback: String::new(),
-            gemini_prompt: "Suggest 3 great shows or movies to watch tonight".to_string(),
-            gemini_reply: String::new(),
-            gemini_last_id: None,
-            gemini_web_last_id: None,
-            gemini_busy: false,
-            gemini_text_mode: false,
-            gemini_listening: false,
+            was_paused: false,
             airplay: AirPlayController::new(),
             web_companion: web_server::WebCompanionController::new(),
             cast_env: CastEnvironmentInfo::default(),
@@ -503,7 +473,7 @@ impl AstryxTvApp {
                     self.focus = if !self.cached_visible.is_empty() {
                         FocusTarget::App(0)
                     } else {
-                        FocusTarget::Dock(0)
+                        FocusTarget::Dock(self.settings_dock_pos())
                     };
                 } else if i >= self.cached_favs.len() {
                     self.focus = FocusTarget::Fav(self.cached_favs.len() - 1);
@@ -511,7 +481,7 @@ impl AstryxTvApp {
             }
             FocusTarget::App(i) => {
                 if self.cached_visible.is_empty() {
-                    self.focus = FocusTarget::Dock(0);
+                    self.focus = FocusTarget::Dock(self.settings_dock_pos());
                 } else if i >= self.cached_visible.len() {
                     self.focus = FocusTarget::App(self.cached_visible.len() - 1);
                 }
@@ -525,13 +495,7 @@ impl AstryxTvApp {
     }
 
     fn open_modal(&mut self, modal: ActiveModal) {
-        if matches!(
-            modal,
-            ActiveModal::PhoneCompanion
-                | ActiveModal::CastHub
-                | ActiveModal::GeminiSettings
-                | ActiveModal::A2ui
-        ) {
+        if matches!(modal, ActiveModal::PhoneCompanion | ActiveModal::CastHub) {
             self.local_ip = bridge::get_local_ip();
             self.web_companion.set_local_ip(&self.local_ip);
         }
@@ -560,13 +524,6 @@ impl AstryxTvApp {
         if self.modal == ActiveModal::Welcome {
             self.config.onboarding_done = true;
             self.save_config();
-        }
-        if self.modal == ActiveModal::Gemini {
-            if self.gemini_listening {
-                let _ = bridge::stop_voice_recording();
-                self.gemini_listening = false;
-            }
-            bridge::stop_speaking();
         }
         self.modal_close_focused = false;
         if let Some((prev_modal, prev_focus)) = self.modal_stack.pop() {
@@ -614,15 +571,17 @@ impl AstryxTvApp {
     fn companion_url(&self, fragment: &str) -> String {
         let tok = self.web_companion.token();
         let mut url = format!("http://{}:{WEB_COMPANION_PORT}/", self.local_ip);
+        let clean_frag = fragment.trim().trim_start_matches('#');
         if !tok.is_empty() {
-            url.push_str("?token=");
+            url.push_str("#token=");
             url.push_str(&tok);
-        }
-        if !fragment.is_empty() {
-            if !fragment.starts_with('#') {
-                url.push('#');
+            if !clean_frag.is_empty() {
+                url.push('&');
+                url.push_str(clean_frag);
             }
-            url.push_str(fragment);
+        } else if !clean_frag.is_empty() {
+            url.push('#');
+            url.push_str(clean_frag);
         }
         url
     }
@@ -634,21 +593,11 @@ impl AstryxTvApp {
         self.pending_wallpaper_reload = true;
     }
 
-    fn apply_restored_config(
-        &mut self,
-        mut cfg: LauncherConfig,
-        ctx: &egui::Context,
-        allow_key_overwrite: bool,
-    ) {
-        if !allow_key_overwrite || cfg.gemini_api_key.trim().is_empty() {
-            cfg.gemini_api_key = self.config.gemini_api_key.clone();
-        }
+    fn apply_restored_config(&mut self, mut cfg: LauncherConfig, ctx: &egui::Context) {
         cfg.airplay_video_enabled = self.config.airplay_video_enabled;
         let cache_dir = bridge::get_cache_dir();
         cfg.sanitize(&cache_dir, &self.apps);
         self.config = cfg;
-        self.gemini_last_id = None;
-        self.gemini_web_last_id = None;
         self.pending_custom_wallpaper = None;
         self.save_config();
         let tol = if self.config.lightweight_mode { 0.6 } else { 0.1 };
@@ -823,6 +772,7 @@ impl AstryxTvApp {
         }
         let url = release.apk_url.clone();
         let expected_size = release.apk_size;
+        let expected_sha256 = release.apk_sha256.clone();
         self.updater_state = UpdaterState::Downloading {
             release,
             downloaded: 0,
@@ -833,10 +783,16 @@ impl AstryxTvApp {
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
             let ctx_prog = ctx.clone();
-            let res = updater::download_apk(&url, &cache_dir, expected_size, move |dl, tot| {
-                let _ = tx_prog.send(BgMsg::UpdateDownloadProgress(dl, tot));
-                ctx_prog.request_repaint();
-            });
+            let res = updater::download_apk(
+                &url,
+                &cache_dir,
+                expected_size,
+                expected_sha256.as_deref(),
+                move |dl, tot| {
+                    let _ = tx_prog.send(BgMsg::UpdateDownloadProgress(dl, tot));
+                    ctx_prog.request_repaint();
+                },
+            );
             let _ = tx.send(BgMsg::UpdateDownloadDone(res));
             ctx.request_repaint();
         });
@@ -932,9 +888,29 @@ impl AstryxTvApp {
 
     fn icon_pixel_size(&self) -> usize {
         if self.config.lightweight_mode {
-            256
+            112
         } else {
-            512
+            144
+        }
+    }
+
+    fn trim_memory_caches(&mut self, level: i32) {
+        // TRIM_MEMORY_UI_HIDDEN (20) / severe running trim (10/15) / background (40+)
+        if level >= 20 || level == 10 || level == 15 {
+            self.wallpaper_tex = None;
+            self.wallpaper_loading = None;
+        }
+        if level >= 40 || level == 10 || level == 15 {
+            self.icon_textures.clear();
+            self.icon_loading.clear();
+        } else if level >= 20 && self.icon_textures.len() > 10 {
+            let keep: HashSet<&str> = self
+                .cached_visible
+                .iter()
+                .take(10)
+                .map(|a| a.package_name.as_str())
+                .collect();
+            self.icon_textures.retain(|k, _| keep.contains(k.as_str()));
         }
     }
 
@@ -983,15 +959,19 @@ impl AstryxTvApp {
                     }
                     self.rebuild_app_lists();
                     if matches!(self.focus, FocusTarget::App(0)) && self.cached_visible.is_empty() {
-                        self.focus = FocusTarget::Dock(0);
+                        self.focus = FocusTarget::Dock(self.settings_dock_pos());
                     }
-                    // Batch-load all visible app icons on 1 clean worker thread (no 11-thread spawn storm!)
-                    let pkgs: Vec<String> = self
-                        .cached_visible
-                        .iter()
-                        .filter(|a| !self.icon_textures.contains_key(&a.package_name) && !self.icon_loading.contains(&a.package_name))
-                        .map(|a| a.package_name.clone())
-                        .collect();
+                    // Lazy-load only the initial visible slice (first 16 visible + 12 favorites) on 1 worker thread
+                    let mut seen_init = HashSet::new();
+                    let mut pkgs: Vec<String> = Vec::new();
+                    for a in self.cached_favs.iter().take(12).chain(self.cached_visible.iter().take(16)) {
+                        if !self.icon_textures.contains_key(&a.package_name)
+                            && !self.icon_loading.contains(&a.package_name)
+                            && seen_init.insert(a.package_name.clone())
+                        {
+                            pkgs.push(a.package_name.clone());
+                        }
+                    }
                     for p in &pkgs {
                         self.icon_loading.insert(p.clone());
                     }
@@ -1011,6 +991,27 @@ impl AstryxTvApp {
                 BgMsg::IconDone(pkg, img) => {
                     self.icon_loading.remove(&pkg);
                     if let Some(img) = img {
+                        const MAX_ICON_CACHE: usize = 48;
+                        if self.icon_textures.len() >= MAX_ICON_CACHE
+                            && !self.icon_textures.contains_key(&pkg)
+                        {
+                            let keep: HashSet<&str> = self
+                                .cached_favs
+                                .iter()
+                                .take(12)
+                                .chain(self.cached_visible.iter().take(16))
+                                .map(|a| a.package_name.as_str())
+                                .collect();
+                            let evict_key = self
+                                .icon_textures
+                                .keys()
+                                .find(|k| !keep.contains(k.as_str()))
+                                .or_else(|| self.icon_textures.keys().next())
+                                .cloned();
+                            if let Some(k) = evict_key {
+                                self.icon_textures.remove(&k);
+                            }
+                        }
                         let tex = ctx.load_texture(
                             format!("icon_{pkg}"),
                             img,
@@ -1130,65 +1131,6 @@ impl AstryxTvApp {
                         self.show_toast(format!("Update failed: {e}"));
                     }
                 },
-                BgMsg::GeminiReplied { is_web, result } => {
-                    self.gemini_busy = false;
-                    match result {
-                        Ok(reply) => {
-                            if !reply.interaction_id.is_empty() {
-                                if is_web {
-                                    self.gemini_web_last_id = Some(reply.interaction_id);
-                                } else {
-                                    self.gemini_last_id = Some(reply.interaction_id);
-                                }
-                            }
-                            let text_copy = reply.text.clone();
-                            self.gemini_reply = reply.text;
-                            if !self.gemini_text_mode {
-                                let played = reply
-                                    .tts_wav
-                                    .as_deref()
-                                    .map(bridge::play_wav_bytes)
-                                    .unwrap_or(false);
-                                if !played {
-                                    bridge::speak_fallback_tts(&text_copy);
-                                }
-                                self.a2ui_feedback =
-                                    format!("🔊 Speaking ({})", self.config.gemini_model);
-                            } else {
-                                self.a2ui_feedback =
-                                    format!("✓ Gemini ({}) replied", self.config.gemini_model);
-                            }
-                        }
-                        Err(e) => {
-                            self.a2ui_feedback = format!("Gemini error: {e}");
-                            self.show_toast(format!("Gemini error: {e}"));
-                        }
-                    }
-                }
-                BgMsg::GeminiA2uiReady(res) => {
-                    self.gemini_busy = false;
-                    match res {
-                        Ok(json_payload) => {
-                            self.a2ui_input = json_payload.clone();
-                            match self.a2ui.process_json(&json_payload) {
-                                Ok(n) => {
-                                    self.a2ui_feedback = format!(
-                                        "✓ Gemini generated & applied {n} live A2UI surface message(s)"
-                                    );
-                                    self.show_toast("✓ Gemini A2UI shelf added to Home!");
-                                }
-                                Err(e) => {
-                                    self.a2ui_feedback =
-                                        format!("Gemini JSON parse error: {e}");
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            self.a2ui_feedback = format!("Gemini error: {e}");
-                            self.show_toast(format!("Gemini error: {e}"));
-                        }
-                    }
-                }
                 BgMsg::CastEnvLoaded(env) => {
                     self.cast_env = env;
                 }
@@ -1284,69 +1226,6 @@ impl AstryxTvApp {
                         self.show_toast("Rejected invalid wallpaper path");
                     }
                 }
-                WebCmd::PushA2ui(payload) => {
-                    match self.a2ui.process_json(&payload) {
-                        Ok(n) => self.show_toast(format!("A2UI: Applied {n} surface message(s)")),
-                        Err(e) => self.show_toast(format!("A2UI rejected: {e}")),
-                    }
-                }
-                WebCmd::SetGeminiKey(key) => {
-                    self.config.gemini_api_key = key;
-                    self.gemini_last_id = None;
-                    self.gemini_web_last_id = None;
-                    self.save_config();
-                    self.show_toast(if self.config.gemini_api_key.is_empty() {
-                        "Cleared Gemini API key"
-                    } else {
-                        "✓ Saved Gemini API key"
-                    });
-                }
-                WebCmd::SetGeminiModel(model) => {
-                    if gemini::GEMINI_MODELS.iter().any(|&m| m == model) {
-                        self.config.gemini_model = model;
-                        self.gemini_last_id = None;
-                        self.gemini_web_last_id = None;
-                        self.save_config();
-                        self.show_toast(format!("Gemini model: {}", self.config.gemini_model));
-                    } else {
-                        self.show_toast("Rejected unsupported Gemini model");
-                    }
-                }
-                WebCmd::AskGemini(prompt) => {
-                    if !self.config.gemini_enabled {
-                        self.show_toast("Gemini AI is disabled in Settings");
-                    } else {
-                        if self.gemini_listening {
-                            let _ = bridge::stop_voice_recording();
-                            self.gemini_listening = false;
-                        }
-                        self.gemini_prompt = prompt.clone();
-                        self.open_modal(ActiveModal::Gemini);
-                        self.spawn_ask_gemini(ctx.clone(), prompt, true);
-                    }
-                }
-                WebCmd::AskGeminiVoice(audio_bytes, mime) => {
-                    self.web_companion.release_voice_bytes(audio_bytes.len());
-                    if !self.config.gemini_enabled {
-                        self.show_toast("Gemini AI is disabled in Settings");
-                    } else {
-                        if self.gemini_listening {
-                            let _ = bridge::stop_voice_recording();
-                            self.gemini_listening = false;
-                        }
-                        self.gemini_text_mode = false;
-                        self.open_modal(ActiveModal::Gemini);
-                        self.spawn_ask_gemini_voice(ctx.clone(), audio_bytes, mime, true);
-                    }
-                }
-                WebCmd::GeminiA2ui(prompt) => {
-                    if !self.config.gemini_enabled {
-                        self.show_toast("Gemini AI is disabled in Settings");
-                    } else {
-                        self.gemini_prompt = prompt.clone();
-                        self.spawn_gemini_a2ui(ctx.clone(), prompt);
-                    }
-                }
                 WebCmd::SetScreensaverStyle(name) => {
                     self.config.screensaver_style = match name.as_str() {
                         "GlassCard" => ScreensaverStyle::GlassCard,
@@ -1363,7 +1242,7 @@ impl AstryxTvApp {
                 }
                 WebCmd::ImportConfigJson(json) => {
                     if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&json) {
-                        self.apply_restored_config(cfg, ctx, false);
+                        self.apply_restored_config(cfg, ctx);
                         self.show_toast("Restored backup configuration!");
                     }
                 }
@@ -1423,165 +1302,6 @@ impl AstryxTvApp {
                 }
             }
         }
-    }
-
-    fn tv_context_summary(&self) -> String {
-        let city = sanitize_line(&self.config.weather_city, 64);
-        let w = self
-            .weather
-            .as_ref()
-            .map(|w| {
-                let cond = sanitize_line(&w.condition, 32);
-                format!("{city}, {cond} ({}°C)", w.temp_c)
-            })
-            .unwrap_or(city);
-        let fav_names: Vec<String> = self
-            .cached_favs
-            .iter()
-            .take(6)
-            .map(|a| sanitize_line(&self.display_label(a), 40))
-            .filter(|s| !s.is_empty())
-            .collect();
-        format!(
-            "Time: {} {}; Weather: {}; Installed apps: {}; Pinned apps: [{}]",
-            self.cached_time_str,
-            self.cached_date_str,
-            w,
-            self.apps.len(),
-            fav_names.join(", ")
-        )
-    }
-
-    fn start_gemini_voice_listen(&mut self) {
-        if !self.config.gemini_enabled {
-            self.a2ui_feedback = "Gemini AI is disabled in Settings".to_string();
-            return;
-        }
-        if self.config.gemini_api_key.trim().is_empty() {
-            self.a2ui_feedback =
-                "Add your Gemini API key via Phone Companion first".to_string();
-            return;
-        }
-        bridge::stop_speaking();
-        let status = bridge::start_voice_recording();
-        if status == "OK" {
-            self.gemini_listening = true;
-            self.a2ui_feedback = "🎤 Listening — speak now (auto-sends on pause, or press OK)".to_string();
-        } else if status == "NEED_MIC_PERMISSION" {
-            self.gemini_listening = false;
-            self.a2ui_feedback = "Allow microphone access on TV, then press Speak again".to_string();
-        } else {
-            self.gemini_listening = false;
-            self.a2ui_feedback = status.trim_start_matches("ERR:").to_string();
-        }
-    }
-
-    fn finish_gemini_voice_listen(&mut self, ctx: egui::Context) {
-        self.gemini_listening = false;
-        let wav = bridge::stop_voice_recording();
-        if wav.len() < 800 {
-            self.a2ui_feedback = "Didn't catch that — press Speak and talk closer to the mic".to_string();
-            return;
-        }
-        self.spawn_ask_gemini_voice(ctx, wav, "audio/wav".to_string(), false);
-    }
-
-    fn spawn_ask_gemini_voice(
-        &mut self,
-        ctx: egui::Context,
-        audio: Vec<u8>,
-        mime: String,
-        is_web: bool,
-    ) {
-        if !self.config.gemini_enabled {
-            self.a2ui_feedback = "Gemini AI is disabled in Settings".to_string();
-            self.show_toast("Gemini AI is disabled in Settings");
-            return;
-        }
-        if self.gemini_busy {
-            return;
-        }
-        let api_key = self.config.gemini_api_key.clone();
-        let model = self.config.gemini_model.clone();
-        let prev_id = if is_web {
-            self.gemini_web_last_id.clone()
-        } else {
-            self.gemini_last_id.clone()
-        };
-        let tv_ctx = self.tv_context_summary();
-        let tx = self.tx.clone();
-        self.gemini_busy = true;
-        self.a2ui_feedback = format!("✦ Gemini ({model}) processing voice...");
-        std::thread::spawn(move || {
-            let result = gemini::ask_tv_voice_assistant(
-                &api_key,
-                &model,
-                &audio,
-                &mime,
-                prev_id.as_deref(),
-                &tv_ctx,
-            );
-            let _ = tx.send(BgMsg::GeminiReplied { is_web, result });
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_ask_gemini(&mut self, ctx: egui::Context, prompt: String, is_web: bool) {
-        if !self.config.gemini_enabled {
-            self.a2ui_feedback = "Gemini AI is disabled in Settings".to_string();
-            self.show_toast("Gemini AI is disabled in Settings");
-            return;
-        }
-        if self.gemini_busy {
-            return;
-        }
-        bridge::stop_speaking();
-        let api_key = self.config.gemini_api_key.clone();
-        let model = self.config.gemini_model.clone();
-        let prev_id = if is_web {
-            self.gemini_web_last_id.clone()
-        } else {
-            self.gemini_last_id.clone()
-        };
-        let tv_ctx = self.tv_context_summary();
-        let with_tts = !self.gemini_text_mode;
-        let tx = self.tx.clone();
-        self.gemini_busy = true;
-        self.a2ui_feedback = format!("✦ Gemini ({model}) thinking...");
-        std::thread::spawn(move || {
-            let result = gemini::ask_tv_assistant(
-                &api_key,
-                &model,
-                &prompt,
-                prev_id.as_deref(),
-                &tv_ctx,
-                with_tts,
-            );
-            let _ = tx.send(BgMsg::GeminiReplied { is_web, result });
-            ctx.request_repaint();
-        });
-    }
-
-    fn spawn_gemini_a2ui(&mut self, ctx: egui::Context, prompt: String) {
-        if !self.config.gemini_enabled {
-            self.a2ui_feedback = "Gemini AI is disabled in Settings".to_string();
-            self.show_toast("Gemini AI is disabled in Settings");
-            return;
-        }
-        if self.gemini_busy {
-            return;
-        }
-        let api_key = self.config.gemini_api_key.clone();
-        let model = self.config.gemini_model.clone();
-        let tv_ctx = self.tv_context_summary();
-        let tx = self.tx.clone();
-        self.gemini_busy = true;
-        self.a2ui_feedback = format!("🧩 Gemini ({model}) building A2UI surface...");
-        std::thread::spawn(move || {
-            let res = gemini::generate_a2ui_surface(&api_key, &model, &prompt, &tv_ctx);
-            let _ = tx.send(BgMsg::GeminiA2uiReady(res));
-            ctx.request_repaint();
-        });
     }
 
     fn visible_apps(&self) -> Vec<TvAppInfo> {
@@ -1852,6 +1572,7 @@ impl AstryxTvApp {
         }
 
         let dock_last = dock.len().saturating_sub(1);
+        let settings_pos = self.settings_dock_pos();
         let has_weather = self.config.show_header && self.config.show_weather;
         let has_favs = !favs.is_empty();
         let app_len = visible.len();
@@ -1933,7 +1654,7 @@ impl AstryxTvApp {
             }
             FocusTarget::Weather => {
                 if right {
-                    self.focus = FocusTarget::Dock(0);
+                    self.focus = FocusTarget::Dock(settings_pos);
                 } else if down {
                     if is_zenith {
                         if app_len > 0 {
@@ -1955,7 +1676,7 @@ impl AstryxTvApp {
                     if has_weather {
                         self.focus = FocusTarget::Weather;
                     } else {
-                        self.focus = FocusTarget::Dock(0);
+                        self.focus = FocusTarget::Dock(settings_pos);
                     }
                 } else if down && app_len > 0 {
                     self.focus = FocusTarget::App(i.min(app_len - 1));
@@ -1963,7 +1684,7 @@ impl AstryxTvApp {
             }
             FocusTarget::App(i) => {
                 if is_zenith {
-                    // Zenith Horizon: single sleek horizontal liquid-glass dock row
+                    // Zenith Horizon: vertically centered horizontal row of floating circular icons
                     if left {
                         self.focus = FocusTarget::App(i.saturating_sub(1));
                     } else if right && i + 1 < app_len {
@@ -1972,7 +1693,7 @@ impl AstryxTvApp {
                         if has_weather {
                             self.focus = FocusTarget::Weather;
                         } else {
-                            self.focus = FocusTarget::Dock(0);
+                            self.focus = FocusTarget::Dock(settings_pos);
                         }
                     } else if down {
                         self.last_app_idx = i;
@@ -1998,7 +1719,7 @@ impl AstryxTvApp {
                         } else if has_weather {
                             self.focus = FocusTarget::Weather;
                         } else {
-                            self.focus = FocusTarget::Dock(col.min(dock_last));
+                            self.focus = FocusTarget::Dock(settings_pos);
                         }
                     } else if down {
                         if row + 1 < total_rows {
@@ -2016,7 +1737,7 @@ impl AstryxTvApp {
                     if app_len > 0 {
                         self.focus = FocusTarget::App(self.last_app_idx.min(app_len - 1));
                     } else {
-                        self.focus = FocusTarget::Dock(0);
+                        self.focus = FocusTarget::Dock(settings_pos);
                     }
                 }
             }
@@ -2865,8 +2586,6 @@ impl AstryxTvApp {
             200 => Self::draw_dock_icon(p, c, 0, color),
             // Apps shortcut: 4-square grid
             201 => Self::draw_dock_icon(p, c, 3, color),
-            // Gemini AI sparkle shortcut
-            203 => Self::draw_dock_icon(p, c, 7, color),
             // AirPlay & Google Cast shortcut
             16 => Self::draw_dock_icon(p, c, 8, color),
             // System Settings shortcut: cog
@@ -2876,17 +2595,20 @@ impl AstryxTvApp {
 
     fn dock_items(&self) -> Vec<(usize, &'static str)> {
         let mut items = vec![(0, "Wi-Fi"), (1, "VPN"), (2, "Search")];
-        if self.config.gemini_enabled {
-            items.push((7, "Gemini AI"));
-        }
         if self.config.cast_enabled {
             items.push((8, "AirPlay & Cast"));
         }
         items.push((3, "Theme"));
-        items.push((4, "A2UI"));
         items.push((5, "Refresh"));
         items.push((6, "Settings"));
         items
+    }
+
+    fn settings_dock_pos(&self) -> usize {
+        let dock = self.dock_items();
+        dock.iter()
+            .position(|&(id, _)| id == 6)
+            .unwrap_or_else(|| dock.len().saturating_sub(1))
     }
 
     fn trigger_dock_action(&mut self, action_id: usize, ctx: &egui::Context) {
@@ -2895,16 +2617,8 @@ impl AstryxTvApp {
             1 => self.open_vpn_app(),
             2 => self.open_modal(ActiveModal::Search),
             3 => self.open_modal(ActiveModal::Theme),
-            4 => self.open_modal(ActiveModal::A2ui),
             5 => self.force_refresh_all(ctx),
             6 => self.open_modal(ActiveModal::Settings),
-            7 => {
-                self.gemini_text_mode = false;
-                self.open_modal(ActiveModal::Gemini);
-                if !self.config.gemini_api_key.trim().is_empty() && !self.gemini_busy {
-                    self.start_gemini_voice_listen();
-                }
-            }
             8 => {
                 self.local_ip = bridge::get_local_ip();
                 bridge::refresh_google_cast_discovery();
@@ -2913,234 +2627,6 @@ impl AstryxTvApp {
             }
             _ => {}
         }
-    }
-
-    fn draw_gemini_sparkle(painter: &egui::Painter, c: Pos2, radius: f32, color: Color32) {
-        let waist = radius * 0.27;
-        let vert = vec![
-            c + Vec2::new(0.0, -radius),
-            c + Vec2::new(waist, 0.0),
-            c + Vec2::new(0.0, radius),
-            c + Vec2::new(-waist, 0.0),
-        ];
-        let horiz = vec![
-            c + Vec2::new(-radius, 0.0),
-            c + Vec2::new(0.0, -waist),
-            c + Vec2::new(radius, 0.0),
-            c + Vec2::new(0.0, waist),
-        ];
-        painter.add(egui::Shape::convex_polygon(vert, color, Stroke::NONE));
-        painter.add(egui::Shape::convex_polygon(horiz, color, Stroke::NONE));
-        painter.circle_filled(c, waist * 1.05, color);
-    }
-
-    fn draw_gemini_voice_orb(
-        &self,
-        ui: &mut Ui,
-        ctx: &egui::Context,
-        listening: bool,
-        thinking: bool,
-        speaking: bool,
-        audio_level: f32,
-    ) -> egui::Response {
-        let t = self.start_time.elapsed().as_secs_f32();
-        let accent = self.config.accent();
-        let accent2 = self.config.accent2();
-        let live_c = if listening {
-            Color32::from_rgb(52, 211, 153) // Emerald-cyan live mic
-        } else if thinking {
-            Color32::from_rgb(168, 85, 247) // Violet reasoning vortex
-        } else if speaking {
-            accent
-        } else {
-            accent
-        };
-
-        let energy = if listening {
-            0.30 + audio_level.clamp(0.0, 1.0) * 0.85
-        } else if speaking {
-            0.28 + audio_level.clamp(0.0, 1.0) * 0.80
-        } else if thinking {
-            0.55 + (t * 4.2).sin() * 0.15
-        } else {
-            0.14 + (t * 1.6).sin() * 0.04
-        };
-
-        let area_size = Vec2::new(ui.available_width(), 206.0);
-        let (rect, resp) = ui.allocate_exact_size(area_size, Sense::click());
-        let p = ui.painter();
-        let center = rect.center();
-        let base_r = 56.0_f32;
-
-        // 1. Expanding Sonar / Atmospheric Aura Rings
-        for ring_i in 0..3 {
-            let phase = ((t * (if listening || speaking { 0.85 } else { 0.42 })
-                + ring_i as f32 * 0.33)
-                % 1.0)
-                .clamp(0.0, 1.0);
-            let r = base_r + 12.0 + phase * (38.0 + energy * 24.0);
-            let alpha = ((1.0 - phase) * (42.0 + energy * 52.0)).clamp(0.0, 110.0) as u8;
-            let rc = if ring_i % 2 == 0 { live_c } else { accent2 };
-            p.circle_stroke(
-                center,
-                r,
-                Stroke::new(
-                    1.4_f32,
-                    Color32::from_rgba_unmultiplied(rc.r(), rc.g(), rc.b(), alpha),
-                ),
-            );
-        }
-
-        // 2. 28-Bar Radial Soundwave Equalizer (reacts live to mic / TTS voice level!)
-        let bar_count = 28usize;
-        for b in 0..bar_count {
-            let ang = (b as f32 / bar_count as f32) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-            let dir = Vec2::new(ang.cos(), ang.sin());
-            let wave = ((ang * 4.0 + t * 7.5).sin() * 0.5 + 0.5)
-                * ((ang * 3.0 - t * 5.2).cos() * 0.5 + 0.5);
-            let bar_len = if listening || speaking {
-                4.0 + (audio_level * 26.0 + 5.0) * (0.35 + wave * 0.95)
-            } else if thinking {
-                4.0 + 10.0 * ((ang * 2.0 + t * 6.5).sin() * 0.5 + 0.5)
-            } else {
-                2.5 + 2.5 * ((ang * 3.0 + t * 1.8).sin() * 0.5 + 0.5)
-            };
-            let inner = center + dir * (base_r + 14.0);
-            let outer = center + dir * (base_r + 14.0 + bar_len);
-            let bar_alpha = if listening || speaking {
-                (115.0 + audio_level * 135.0).clamp(90.0, 250.0) as u8
-            } else if thinking {
-                145
-            } else {
-                68
-            };
-            let bc = if b % 2 == 0 { live_c } else { accent2 };
-            p.line_segment(
-                [inner, outer],
-                Stroke::new(
-                    2.6_f32,
-                    Color32::from_rgba_unmultiplied(bc.r(), bc.g(), bc.b(), bar_alpha),
-                ),
-            );
-        }
-
-        // 3. Deep Translucent Core Sphere
-        p.circle_filled(
-            center,
-            base_r - 2.0,
-            Color32::from_rgba_unmultiplied(10, 15, 30, 225),
-        );
-        p.circle_filled(
-            center,
-            base_r * (0.68 + energy * 0.14),
-            Color32::from_rgba_unmultiplied(live_c.r(), live_c.g(), live_c.b(), 36),
-        );
-
-        // 4. Three Phase-Shifted 64-Vertex Harmonic Liquid-Plasma Ribbons
-        let speed = if thinking {
-            4.8
-        } else if listening || speaking {
-            3.6
-        } else {
-            1.4
-        };
-        let layers: [(Color32, f32, f32, f32); 3] = [
-            (
-                Color32::from_rgba_unmultiplied(accent2.r(), accent2.g(), accent2.b(), 185),
-                2.4_f32,
-                1.0,
-                0.0,
-            ),
-            (
-                Color32::from_rgba_unmultiplied(live_c.r(), live_c.g(), live_c.b(), 235),
-                2.8_f32,
-                -1.35,
-                1.1,
-            ),
-            (
-                Color32::from_rgba_unmultiplied(235, 246, 255, 195),
-                1.5_f32,
-                1.75,
-                2.3,
-            ),
-        ];
-        let segs = 64usize;
-        let amp = 2.2 + energy * 11.5;
-        for (col, width, dir_mul, phase_off) in layers {
-            let mut pts = Vec::with_capacity(segs);
-            for k in 0..segs {
-                let th = (k as f32 / segs as f32) * std::f32::consts::TAU;
-                let h1 = (th * 3.0 + t * speed * dir_mul + phase_off).sin();
-                let h2 = (th * 5.0 - t * speed * 1.3 * dir_mul + phase_off * 1.7).cos() * 0.6;
-                let h3 = (th * 7.0 + t * speed * 0.8 * dir_mul).sin() * 0.32;
-                let r = base_r + amp * (h1 + h2 + h3) * 0.55;
-                pts.push(center + Vec2::new(th.cos() * r, th.sin() * r));
-            }
-            p.add(egui::Shape::closed_line(pts, Stroke::new(width, col)));
-        }
-
-        // 5. Twin Orbiting Gemini 4-Point Sparkle Satellites
-        let orbit_speed = if thinking { 3.4 } else { 1.15 };
-        for sat in 0..2 {
-            let a = t * orbit_speed + sat as f32 * std::f32::consts::PI;
-            let orbit_r = base_r + 9.0 + (a * 2.0).sin() * 4.0;
-            let pos = center + Vec2::new(a.cos() * orbit_r, a.sin() * orbit_r * 0.88);
-            let sc = if sat == 0 {
-                Color32::WHITE
-            } else {
-                accent2
-            };
-            Self::draw_gemini_sparkle(p, pos, if thinking { 6.2 } else { 4.8 }, sc);
-        }
-
-        // 6. Central Vector State Glyph (Mic / Thinking Sparkle / Speaking Waves)
-        if listening {
-            // Glowing Microphone capsule + stand
-            let mic_c = Color32::WHITE;
-            p.rect_filled(
-                Rect::from_center_size(center + Vec2::new(0.0, -4.5), Vec2::new(10.0, 16.0)),
-                CornerRadius::same(5),
-                mic_c,
-            );
-            let mut arc_pts = Vec::new();
-            for step in 0..=12 {
-                let a = (step as f32 / 12.0) * std::f32::consts::PI;
-                arc_pts.push(center + Vec2::new(a.cos() * 9.0, a.sin() * 9.0 - 3.5));
-            }
-            p.add(egui::Shape::line(arc_pts, Stroke::new(2.2_f32, mic_c)));
-            p.line_segment(
-                [center + Vec2::new(0.0, 5.5), center + Vec2::new(0.0, 11.0)],
-                Stroke::new(2.2_f32, mic_c),
-            );
-            p.line_segment(
-                [center + Vec2::new(-5.0, 11.0), center + Vec2::new(5.0, 11.0)],
-                Stroke::new(2.2_f32, mic_c),
-            );
-        } else if speaking {
-            // Animated 5-bar inner voice wave
-            for k in -2i32..=2 {
-                let x = center.x + k as f32 * 6.2;
-                let h = 6.0
-                    + (1.0 - (k.abs() as f32 * 0.28))
-                        * (8.0 + audio_level * 20.0 * ((t * 10.0 + k as f32).sin() * 0.5 + 0.5));
-                p.line_segment(
-                    [Pos2::new(x, center.y - h), Pos2::new(x, center.y + h)],
-                    Stroke::new(3.0_f32, Color32::WHITE),
-                );
-            }
-        } else {
-            let pulse = 12.5 + (t * if thinking { 5.0 } else { 2.0 }).sin() * 2.2;
-            Self::draw_gemini_sparkle(p, center, pulse, Color32::WHITE);
-            Self::draw_gemini_sparkle(
-                p,
-                center + Vec2::new(11.5, -11.5),
-                4.8,
-                live_c,
-            );
-        }
-
-        ctx.request_repaint();
-        resp
     }
 
     fn draw_dock_icon(painter: &egui::Painter, center: Pos2, idx: usize, color: Color32) {
@@ -3205,24 +2691,6 @@ impl AstryxTvApp {
                     );
                 }
             }
-            4 => {
-                // A2UI stacked diamond layers
-                let top = vec![
-                    center + Vec2::new(0.0, -7.0),
-                    center + Vec2::new(7.0, -2.5),
-                    center + Vec2::new(0.0, 2.0),
-                    center + Vec2::new(-7.0, -2.5),
-                ];
-                painter.add(egui::Shape::closed_line(top, s));
-                painter.add(egui::Shape::line(
-                    vec![
-                        center + Vec2::new(-6.5, 2.5),
-                        center + Vec2::new(0.0, 6.5),
-                        center + Vec2::new(6.5, 2.5),
-                    ],
-                    s,
-                ));
-            }
             5 => {
                 // Refresh circular arrow
                 let mut pts = Vec::new();
@@ -3234,73 +2702,6 @@ impl AstryxTvApp {
                 let tip = center + Vec2::new((-0.5f32).cos() * 6.0, (-0.5f32).sin() * 6.0);
                 painter.line_segment([tip, tip + Vec2::new(-3.8, -0.5)], s);
                 painter.line_segment([tip, tip + Vec2::new(0.5, -3.8)], s);
-            }
-            7 => {
-                // Official Google Gemini 4-point concave Bézier star with smooth GPU vertex gradient
-                let r = 10.5_f32;
-                let ctrl = 0.85_f32;
-                let quads: [(Vec2, Vec2, Vec2); 4] = [
-                    (Vec2::new(0.0, -r), Vec2::new(ctrl, -ctrl), Vec2::new(r, 0.0)),
-                    (Vec2::new(r, 0.0), Vec2::new(ctrl, ctrl), Vec2::new(0.0, r)),
-                    (Vec2::new(0.0, r), Vec2::new(-ctrl, ctrl), Vec2::new(-r, 0.0)),
-                    (Vec2::new(-r, 0.0), Vec2::new(-ctrl, -ctrl), Vec2::new(0.0, -r)),
-                ];
-
-                // Smooth Gemini brand gradient: Cyan-Blue (#1BA1E3) -> Blue (#4E86F5) -> Violet (#9B72CB) -> Rose (#D96570)
-                let grad_color = |off: Vec2| -> Color32 {
-                    let u = ((off.x + off.y) / (2.0 * r) + 0.5).clamp(0.0, 1.0);
-                    let stops: [(f32, [f32; 3]); 4] = [
-                        (0.00, [27.0, 161.0, 227.0]),  // #1BA1E3
-                        (0.38, [78.0, 134.0, 245.0]),  // #4E86F5
-                        (0.72, [155.0, 114.0, 203.0]), // #9B72CB
-                        (1.00, [217.0, 101.0, 112.0]), // #D96570
-                    ];
-                    let mut rgb = stops[3].1;
-                    for w in stops.windows(2) {
-                        if u >= w[0].0 && u <= w[1].0 {
-                            let f = ((u - w[0].0) / (w[1].0 - w[0].0)).clamp(0.0, 1.0);
-                            rgb = [
-                                w[0].1[0] + (w[1].1[0] - w[0].1[0]) * f,
-                                w[0].1[1] + (w[1].1[1] - w[0].1[1]) * f,
-                                w[0].1[2] + (w[1].1[2] - w[0].1[2]) * f,
-                            ];
-                            break;
-                        }
-                    }
-                    Color32::from_rgba_unmultiplied(rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, color.a())
-                };
-
-                let mut ring: Vec<Vec2> = Vec::with_capacity(40);
-                let steps = 10usize;
-                for (p0, p1, p2) in quads {
-                    for s_i in 0..steps {
-                        let t = s_i as f32 / steps as f32;
-                        let inv = 1.0 - t;
-                        let pt = p0 * (inv * inv) + p1 * (2.0 * inv * t) + p2 * (t * t);
-                        ring.push(pt);
-                    }
-                }
-
-                let mut mesh = egui::Mesh::default();
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos: center,
-                    uv: egui::epaint::WHITE_UV,
-                    color: grad_color(Vec2::ZERO),
-                });
-                for &off in &ring {
-                    mesh.vertices.push(egui::epaint::Vertex {
-                        pos: center + off,
-                        uv: egui::epaint::WHITE_UV,
-                        color: grad_color(off),
-                    });
-                }
-                let n = ring.len() as u32;
-                for i in 0..n {
-                    mesh.indices.push(0);
-                    mesh.indices.push(1 + i);
-                    mesh.indices.push(1 + ((i + 1) % n));
-                }
-                painter.add(egui::Shape::mesh(mesh));
             }
             8 => {
                 // AirPlay & Google Cast: TV screen with bottom-left cast waves + AirPlay triangle
@@ -3370,9 +2771,10 @@ impl AstryxTvApp {
         let t = self.start_time.elapsed().as_secs_f32();
         let pill_focused =
             self.modal == ActiveModal::None && matches!(self.focus, FocusTarget::Dock(_));
+        let default_dock_pos = self.settings_dock_pos();
         let focused_pos = match self.focus {
             FocusTarget::Dock(pos) => pos,
-            _ => 0,
+            _ => default_dock_pos,
         };
 
         // C2-continuous damped spring integrator (silky ease + tiny organic settle on open, crisp close)
@@ -3785,7 +3187,7 @@ impl AstryxTvApp {
             });
 
         if focus_collapsed {
-            self.focus = FocusTarget::Dock(0);
+            self.focus = FocusTarget::Dock(self.settings_dock_pos());
             self.focus_changed_at = Instant::now();
         }
         if let Some((pos, action_id)) = clicked_action {
@@ -3919,6 +3321,105 @@ impl AstryxTvApp {
         ui.add_space(12.0);
     }
 
+    fn draw_circular_glass_rim(
+        p: &egui::Painter,
+        center: Pos2,
+        radius: f32,
+        focused: bool,
+        accent: Color32,
+    ) {
+        let glass_outer_r = radius + 3.2;
+        if focused {
+            // Luminous outer liquid-glass border tinted with accent + crisp inner white glass bevel
+            p.circle_stroke(center, glass_outer_r, Stroke::new(2.6_f32, accent));
+            p.circle_stroke(
+                center,
+                radius + 0.4,
+                Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 158)),
+            );
+            // Top-left bright specular catchlight arc
+            let segs = 14usize;
+            for k in 0..segs {
+                let f0 = k as f32 / segs as f32;
+                let f1 = (k + 1) as f32 / segs as f32;
+                let a0 = (-168.0_f32 + f0 * 108.0).to_radians();
+                let a1 = (-168.0_f32 + f1 * 108.0).to_radians();
+                let mid = (f0 + f1) * 0.5;
+                let weight = (mid * std::f32::consts::PI).sin().powf(0.8);
+                let alpha = (230.0 * weight) as u8;
+                p.line_segment(
+                    [
+                        center + Vec2::new(a0.cos() * glass_outer_r, a0.sin() * glass_outer_r),
+                        center + Vec2::new(a1.cos() * glass_outer_r, a1.sin() * glass_outer_r),
+                    ],
+                    Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+                );
+            }
+            // Subtle bottom-right counter-reflection arc
+            for k in 0..8usize {
+                let f0 = k as f32 / 8.0;
+                let f1 = (k + 1) as f32 / 8.0;
+                let a0 = (22.0_f32 + f0 * 56.0).to_radians();
+                let a1 = (22.0_f32 + f1 * 56.0).to_radians();
+                let mid = (f0 + f1) * 0.5;
+                let alpha = (68.0 * (mid * std::f32::consts::PI).sin()) as u8;
+                p.line_segment(
+                    [
+                        center + Vec2::new(a0.cos() * glass_outer_r, a0.sin() * glass_outer_r),
+                        center + Vec2::new(a1.cos() * glass_outer_r, a1.sin() * glass_outer_r),
+                    ],
+                    Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+                );
+            }
+        } else {
+            // Sleek translucent frosted liquid-glass border ring around each circular icon
+            p.circle_stroke(
+                center,
+                glass_outer_r,
+                Stroke::new(1.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 118)),
+            );
+            p.circle_stroke(
+                center,
+                radius + 0.3,
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 62)),
+            );
+            // Top-left bright glass specular catchlight
+            let segs = 14usize;
+            for k in 0..segs {
+                let f0 = k as f32 / segs as f32;
+                let f1 = (k + 1) as f32 / segs as f32;
+                let a0 = (-168.0_f32 + f0 * 108.0).to_radians();
+                let a1 = (-168.0_f32 + f1 * 108.0).to_radians();
+                let mid = (f0 + f1) * 0.5;
+                let weight = (mid * std::f32::consts::PI).sin().powf(0.8);
+                let alpha = (218.0 * weight) as u8;
+                p.line_segment(
+                    [
+                        center + Vec2::new(a0.cos() * glass_outer_r, a0.sin() * glass_outer_r),
+                        center + Vec2::new(a1.cos() * glass_outer_r, a1.sin() * glass_outer_r),
+                    ],
+                    Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+                );
+            }
+            // Subtle bottom-right cool ice-blue counter-reflection
+            for k in 0..8usize {
+                let f0 = k as f32 / 8.0;
+                let f1 = (k + 1) as f32 / 8.0;
+                let a0 = (20.0_f32 + f0 * 58.0).to_radians();
+                let a1 = (20.0_f32 + f1 * 58.0).to_radians();
+                let mid = (f0 + f1) * 0.5;
+                let alpha = (125.0 * (mid * std::f32::consts::PI).sin()) as u8;
+                p.line_segment(
+                    [
+                        center + Vec2::new(a0.cos() * glass_outer_r, a0.sin() * glass_outer_r),
+                        center + Vec2::new(a1.cos() * glass_outer_r, a1.sin() * glass_outer_r),
+                    ],
+                    Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(200, 228, 255, alpha)),
+                );
+            }
+        }
+    }
+
     fn draw_app_tile(
         &mut self,
         ui: &mut Ui,
@@ -3932,9 +3433,9 @@ impl AstryxTvApp {
         let focused = self.modal == ActiveModal::None && self.focus == target;
         let accent = self.config.accent();
         let tile_h = if self.config.show_labels {
-            icon_d + 36.0
+            icon_d + 44.0
         } else {
-            icon_d + 16.0
+            icon_d + 24.0
         };
 
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
@@ -3950,15 +3451,22 @@ impl AstryxTvApp {
             0.065,
         );
         let (float_y, breath) = self.resting_focus_motion(focused, focus_t);
-        let base_center = Pos2::new(rect.center().x, rect.top() + icon_d * 0.5 + 8.0 - focus_t * 2.5);
+        let base_center = Pos2::new(rect.center().x, rect.top() + icon_d * 0.5 + 12.0 - focus_t * 3.0);
         let center = Pos2::new(base_center.x, base_center.y - float_y);
-        let radius = icon_d * (0.48 + focus_t * 0.055 + breath * 0.008);
+        let radius = icon_d * (0.47 + focus_t * 0.060 + breath * 0.008);
 
-        // Grounded drop shadow (softens & expands slightly as icon levitates)
+        // Grounded drop shadow so floating icons pop cleanly off any wallpaper
         p.circle_filled(
-            base_center + Vec2::new(0.0, 4.5 + focus_t * 2.5),
-            radius + 1.0 + breath * 2.0,
-            Color32::from_rgba_unmultiplied(0, 0, 0, (90.0 + focus_t * 50.0 - breath * 14.0) as u8),
+            base_center + Vec2::new(0.0, 5.0 + focus_t * 2.5),
+            radius + 3.0 + breath * 1.6,
+            Color32::from_rgba_unmultiplied(0, 0, 0, (105.0 + focus_t * 42.0 - breath * 14.0) as u8),
+        );
+
+        // Soft frosted-glass outer bezel cushion around every circular icon
+        p.circle_filled(
+            center,
+            radius + 3.6,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if focused { 41 } else { 30 }),
         );
 
         // Smooth animated focus glow halo + breathing resting aura
@@ -3966,27 +3474,27 @@ impl AstryxTvApp {
             if breath > 0.01 {
                 p.circle_filled(
                     center,
-                    radius + 9.5 + breath * 4.0,
+                    radius + 11.0 + breath * 3.8,
                     Color32::from_rgba_unmultiplied(
                         accent.r(),
                         accent.g(),
                         accent.b(),
-                        (breath * 34.0) as u8,
+                        (breath * 40.0) as u8,
                     ),
                 );
             }
             p.circle_filled(
                 center,
-                radius + 6.5 * focus_t + breath * 1.8,
+                radius + 7.0 * focus_t + breath * 1.6,
                 Color32::from_rgba_unmultiplied(
                     accent.r(),
                     accent.g(),
                     accent.b(),
-                    (focus_t * 68.0 + breath * 24.0) as u8,
+                    (focus_t * 78.0 + breath * 22.0) as u8,
                 ),
             );
         }
-        self.draw_focus_effects(ctx, p, center, radius, focused, accent);
+        self.draw_focus_effects(ctx, p, center, radius + 3.0, focused, accent);
 
         // Circular icon texture or fallback initial
         if let Some(tex) = self.icon_textures.get(&app.package_name) {
@@ -4009,17 +3517,9 @@ impl AstryxTvApp {
             );
         }
 
-        // Crisp circular glass rim + orbital resting specular shimmer
-        p.circle_stroke(
-            center,
-            radius,
-            if focused {
-                Stroke::new(2.6_f32, accent)
-            } else {
-                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 55))
-            },
-        );
-        self.draw_resting_focus_overlay(ctx, p, center, radius, focused, focus_t, accent);
+        // Crisp liquid-glass circular border + specular catchlight + resting comet rim
+        Self::draw_circular_glass_rim(p, center, radius, focused, accent);
+        self.draw_resting_focus_overlay(ctx, p, center, radius + 3.2, focused, focus_t, accent);
 
         // Label
         if self.config.show_labels {
@@ -4027,15 +3527,24 @@ impl AstryxTvApp {
             if label.chars().count() > 14 {
                 label = format!("{}…", label.chars().take(13).collect::<String>());
             }
+            let lbl_pos = Pos2::new(rect.center().x, center.y + radius + 16.0);
+            let lbl_font = FontId::proportional(if focused { 13.0 } else { 12.0 });
             p.text(
-                Pos2::new(rect.center().x, center.y + radius + 14.0),
+                lbl_pos + Vec2::new(0.0, 1.4),
+                Align2::CENTER_CENTER,
+                &label,
+                lbl_font.clone(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+            );
+            p.text(
+                lbl_pos,
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(if focused { 13.0 } else { 12.0 }),
+                lbl_font,
                 if focused {
                     Color32::WHITE
                 } else {
-                    Color32::from_rgba_unmultiplied(230, 236, 246, 220)
+                    Color32::from_rgba_unmultiplied(236, 242, 252, 235)
                 },
             );
         }
@@ -4043,90 +3552,6 @@ impl AstryxTvApp {
         let clicked = resp.clicked();
         let right_clicked = resp.secondary_clicked();
         (clicked, right_clicked)
-    }
-
-    fn draw_a2ui_surfaces(&self, ui: &mut Ui) {
-        if self.a2ui.surfaces.is_empty() {
-            return;
-        }
-        let accent = self.config.accent();
-        let card_fill = self.config.dock_fill();
-
-        for surface in self.a2ui.surfaces.values() {
-            let root = surface.components.get("root");
-            let title = root
-                .and_then(|c| c.props.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(&surface.surface_id);
-
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(title)
-                    .font(FontId::proportional(14.5))
-                    .strong()
-                    .color(accent),
-            );
-            ui.add_space(4.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
-                for comp in surface.components.values() {
-                    if comp.id == "root" {
-                        continue;
-                    }
-                    let c_title = comp
-                        .props
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&comp.component);
-                    let c_val = comp
-                        .props
-                        .get("value")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let c_sub = comp
-                        .props
-                        .get("subtitle")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-
-                    egui::Frame::NONE
-                        .fill(card_fill)
-                        .stroke(Stroke::new(
-                            1.0_f32,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                        ))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(180.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(c_title)
-                                        .font(FontId::proportional(12.0))
-                                        .color(Color32::from_rgb(185, 200, 224)),
-                                );
-                                if !c_val.is_empty() {
-                                    ui.label(
-                                        RichText::new(c_val)
-                                            .font(FontId::proportional(18.0))
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    );
-                                }
-                                if !c_sub.is_empty() {
-                                    ui.label(
-                                        RichText::new(c_sub)
-                                            .font(FontId::proportional(11.0))
-                                            .color(accent),
-                                    );
-                                }
-                            });
-                        });
-                }
-            });
-            ui.add_space(8.0);
-        }
     }
 
     fn draw_toggle_pill(
@@ -4183,7 +3608,7 @@ impl AstryxTvApp {
 
     fn draw_settings_live_preview(
         &self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         p: &egui::Painter,
         rect: Rect,
         tab: usize,
@@ -4475,131 +3900,7 @@ impl AstryxTvApp {
             );
         }
         // ---------------------------------------------------------------------
-        // MODE B: Live Animated Gemini Plasma Orb Preview (Gemini AI Tab)
-        // ---------------------------------------------------------------------
-        else if tab == 2 {
-            let t = self.start_time.elapsed().as_secs_f32();
-            if !self.config.lightweight_mode {
-                ctx.request_repaint_after(Duration::from_millis(24));
-            }
-            let orb_c = Pos2::new(rect.center().x, rect.center().y - 12.0);
-            let active = self.config.gemini_enabled;
-            let base_r = 28.0_f32;
-
-            // Soft feathered backdrop nebula
-            soft_glow(
-                orb_c,
-                74.0,
-                if active {
-                    Color32::from_rgb(139, 92, 246)
-                } else {
-                    Color32::from_rgb(100, 116, 139)
-                },
-                if active { 48 } else { 18 },
-            );
-
-            // Expanding sonar rings
-            for ri in 0..2 {
-                let phase = ((t * 0.45 + ri as f32 * 0.5) % 1.0).clamp(0.0, 1.0);
-                let r = base_r + 8.0 + phase * 26.0;
-                let a = ((1.0 - phase) * if active { 95.0 } else { 32.0 }) as u8;
-                let rc = if ri == 0 { accent } else { accent2 };
-                p.circle_stroke(
-                    orb_c,
-                    r,
-                    Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(rc.r(), rc.g(), rc.b(), a)),
-                );
-            }
-
-            // 20-bar gentle ambient soundwave equalizer
-            for b in 0..20usize {
-                let ang = (b as f32 / 20.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                let dir = Vec2::new(ang.cos(), ang.sin());
-                let wave = ((ang * 3.0 + t * 2.6).sin() * 0.5 + 0.5)
-                    * ((ang * 2.0 - t * 1.9).cos() * 0.5 + 0.5);
-                let len = if active { 3.5 + wave * 7.5 } else { 2.0 };
-                let bc = if b % 2 == 0 { accent } else { accent2 };
-                p.line_segment(
-                    [orb_c + dir * (base_r + 5.0), orb_c + dir * (base_r + 5.0 + len)],
-                    Stroke::new(
-                        2.0_f32,
-                        Color32::from_rgba_unmultiplied(bc.r(), bc.g(), bc.b(), if active { 155 } else { 45 }),
-                    ),
-                );
-            }
-
-            // Translucent sphere + color plasma lobes + GPU-gradient Gemini star
-            p.circle_filled(orb_c, base_r, Color32::from_rgba_unmultiplied(12, 16, 34, 220));
-            if active {
-                let drift = Vec2::new((t * 1.4).cos() * 7.0, (t * 1.1).sin() * 6.0);
-                p.circle_filled(
-                    orb_c + drift,
-                    18.0,
-                    Color32::from_rgba_unmultiplied(56, 189, 248, 72),
-                );
-                p.circle_filled(
-                    orb_c - drift,
-                    18.0,
-                    Color32::from_rgba_unmultiplied(168, 85, 247, 72),
-                );
-            }
-            p.circle_stroke(
-                orb_c,
-                base_r,
-                Stroke::new(
-                    1.6_f32,
-                    if active {
-                        Color32::from_rgba_unmultiplied(192, 132, 252, 210)
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 55)
-                    },
-                ),
-            );
-            Self::draw_dock_icon(p, orb_c, 7, Color32::WHITE);
-
-            // Bottom model + API key pills
-            let has_key = !self.config.gemini_api_key.trim().is_empty();
-            let model_pill = Rect::from_min_size(
-                Pos2::new(rect.left() + 10.0, rect.bottom() - 26.0),
-                Vec2::new(150.0, 18.0),
-            );
-            p.rect_filled(
-                model_pill,
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-            );
-            p.text(
-                model_pill.center(),
-                Align2::CENTER_CENTER,
-                &self.config.gemini_model,
-                FontId::proportional(9.5),
-                Color32::from_rgb(224, 232, 248),
-            );
-
-            let key_pill = Rect::from_min_size(
-                Pos2::new(rect.right() - 122.0, rect.bottom() - 26.0),
-                Vec2::new(112.0, 18.0),
-            );
-            let key_c = if has_key {
-                Color32::from_rgb(52, 211, 153)
-            } else {
-                Color32::from_rgb(251, 191, 36)
-            };
-            p.rect_filled(
-                key_pill,
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(key_c.r(), key_c.g(), key_c.b(), 34),
-            );
-            p.text(
-                key_pill.center(),
-                Align2::CENTER_CENTER,
-                if has_key { "API Key Ready" } else { "Set Key :8787" },
-                FontId::proportional(9.5),
-                key_c,
-            );
-        }
-        // ---------------------------------------------------------------------
-        // MODE C: Live Miniature TV Home Screen Preview (Appearance + Weather/HUD)
+        // MODE B: Live Miniature TV Home Screen Preview (Appearance + Weather/HUD)
         // ---------------------------------------------------------------------
         else if tab == 0 || tab == 1 {
             // Soft theme glow blobs (hidden in Lightweight Mode so toggle visibly responds!)
@@ -4713,8 +4014,8 @@ impl AstryxTvApp {
                 );
             }
 
-            // Top-right mini dock pill (with live Gemini color star!)
-            let dock_w = if self.config.gemini_enabled { 72.0 } else { 56.0 };
+            // Top-right mini dock pill
+            let dock_w = 56.0;
             let dock_r = Rect::from_min_size(
                 Pos2::new(rect.right() - dock_w - 12.0, rect.top() + 12.0),
                 Vec2::new(dock_w, 18.0),
@@ -4734,22 +4035,6 @@ impl AstryxTvApp {
             p.circle_filled(Pos2::new(dx, dock_r.center().y), 3.0, Color32::from_rgb(52, 211, 153));
             dx += 13.0;
             p.circle_filled(Pos2::new(dx, dock_r.center().y), 3.0, Color32::from_rgb(186, 202, 228));
-            if self.config.gemini_enabled {
-                dx += 14.0;
-                // Mini 4-point Gemini star in preview bar
-                let sc = Pos2::new(dx, dock_r.center().y);
-                let mut pts = Vec::with_capacity(8);
-                for k in 0..8 {
-                    let rad = if k % 2 == 0 { 5.2 } else { 1.8 };
-                    let a = -std::f32::consts::FRAC_PI_2 + k as f32 * std::f32::consts::FRAC_PI_4;
-                    pts.push(sc + Vec2::new(a.cos() * rad, a.sin() * rad));
-                }
-                p.add(egui::Shape::convex_polygon(
-                    pts,
-                    Color32::from_rgb(142, 132, 245),
-                    Stroke::NONE,
-                ));
-            }
             p.circle_filled(Pos2::new(dock_r.right() - 11.0, dock_r.center().y), 4.0, accent);
 
             let tile_colors = [
@@ -4768,7 +4053,7 @@ impl AstryxTvApp {
                 LayoutStyle::Zenith => {
                     if self.config.show_now_playing {
                         let np = Rect::from_min_size(
-                            Pos2::new(rect.left() + 14.0, rect.bottom() - 68.0),
+                            Pos2::new(rect.left() + 14.0, rect.bottom() - 26.0),
                             Vec2::new(138.0, 15.0),
                         );
                         p.rect_filled(np, CornerRadius::same(6), Color32::from_rgba_unmultiplied(0, 0, 0, 112));
@@ -4785,34 +4070,33 @@ impl AstryxTvApp {
                             Color32::from_rgb(220, 230, 246),
                         );
                     }
-                    let (tw, th, gap) = match self.config.icon_size {
-                        IconSize::Compact => (36.0_f32, 22.0_f32, 8.0_f32),
-                        IconSize::Standard => (44.0_f32, 27.0_f32, 9.0_f32),
-                        IconSize::Large => (52.0_f32, 32.0_f32, 9.0_f32),
+                    let (diam, gap) = match self.config.icon_size {
+                        IconSize::Compact => (24.0_f32, 10.0_f32),
+                        IconSize::Standard => (29.0_f32, 11.0_f32),
+                        IconSize::Large => (34.0_f32, 12.0_f32),
                     };
                     let count = 5usize;
-                    let total_w = count as f32 * tw + (count - 1) as f32 * gap;
-                    let start_x = rect.center().x - total_w * 0.5;
-                    let base_y = rect.bottom() - if self.config.show_labels { 22.0 } else { 14.0 } - th;
+                    let total_w = count as f32 * diam + (count - 1) as f32 * gap;
+                    let start_x = rect.center().x - total_w * 0.5 + diam * 0.5;
+                    let cy = rect.center().y + 10.0;
                     for i in 0..count {
-                        let tr_rect = Rect::from_min_size(
-                            Pos2::new(start_x + i as f32 * (tw + gap), base_y),
-                            Vec2::new(tw, th),
+                        let c = Pos2::new(start_x + i as f32 * (diam + gap), cy);
+                        let r = diam * 0.5;
+                        p.circle_filled(c, r, tile_colors[i]);
+                        p.circle_stroke(
+                            c,
+                            r + 1.8,
+                            if i == 0 {
+                                Stroke::new(1.8_f32, accent)
+                            } else {
+                                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 130))
+                            },
                         );
-                        p.rect_filled(tr_rect, CornerRadius::same(7), tile_colors[i]);
-                        if i == 0 {
-                            p.rect_stroke(
-                                tr_rect.expand(1.5),
-                                CornerRadius::same(8),
-                                Stroke::new(1.8_f32, accent),
-                                egui::StrokeKind::Outside,
-                            );
-                        }
                         if self.config.show_labels {
                             p.rect_filled(
                                 Rect::from_center_size(
-                                    Pos2::new(tr_rect.center().x, tr_rect.bottom() + 6.0),
-                                    Vec2::new(tw * 0.65, 3.0),
+                                    Pos2::new(c.x, c.y + r + 7.0),
+                                    Vec2::new(diam * 0.75, 2.8),
                                 ),
                                 CornerRadius::same(1),
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 165),
@@ -6305,11 +5589,10 @@ impl AstryxTvApp {
                     return;
                 }
 
-                // 5 Ribbon Categories: (label, icon_id)
-                const TABS: [(&str, usize); 5] = [
+                // 4 Ribbon Categories: (label, icon_id)
+                const TABS: [(&str, usize); 4] = [
                     ("Appearance", 201),
                     ("Weather & HUD", 4),
-                    ("Gemini AI", 203),
                     ("Apps", 2),
                     ("System", 204),
                 ];
@@ -6326,7 +5609,6 @@ impl AstryxTvApp {
 
                 self.settings_tab = self.settings_tab.min(TABS.len() - 1);
                 let tab = self.settings_tab;
-                let has_key = !self.config.gemini_api_key.trim().is_empty();
 
                 let rows: Vec<SettingRow> = match tab {
                     // Tab 0: Appearance (11 items)
@@ -6505,59 +5787,8 @@ impl AstryxTvApp {
                             kind: 0,
                         },
                     ],
-                    // Tab 2: Gemini AI (6 items)
+                    // Tab 2: Apps & Library (6 items)
                     2 => vec![
-                        SettingRow {
-                            label: "Gemini AI & Top-Bar Icon",
-                            desc: "Enable the multi-color Gemini star in the home screen dock for instant voice chat.",
-                            val: if self.config.gemini_enabled { "ON" } else { "OFF" }.to_string(),
-                            is_on: self.config.gemini_enabled,
-                            icon_id: 203,
-                            kind: 0,
-                        },
-                        SettingRow {
-                            label: "Gemini Model",
-                            desc: "Cycle Interactions API models for voice assistant speed vs deep reasoning quality.",
-                            val: self.config.gemini_model.clone(),
-                            is_on: true,
-                            icon_id: 101,
-                            kind: 1,
-                        },
-                        SettingRow {
-                            label: "Launch Voice Orb",
-                            desc: "Open the floating 60fps liquid-plasma voice orb immediately (press BACK or HOME to exit).",
-                            val: "Start".to_string(),
-                            is_on: has_key && self.config.gemini_enabled,
-                            icon_id: 203,
-                            kind: 2,
-                        },
-                        SettingRow {
-                            label: "API Key & Text Prompts",
-                            desc: "Open the full Gemini AI sheet for Phone Companion API key setup and typed prompts.",
-                            val: if has_key { "Configured" } else { "Set Key" }.to_string(),
-                            is_on: has_key,
-                            icon_id: 200,
-                            kind: 2,
-                        },
-                        SettingRow {
-                            label: "Quick Voice: What to Watch",
-                            desc: "Ask Gemini aloud for 3 curated movie or show picks to watch tonight on your TV.",
-                            val: "Run".to_string(),
-                            is_on: false,
-                            icon_id: 13,
-                            kind: 2,
-                        },
-                        SettingRow {
-                            label: "Clear Chat & A2UI Surfaces",
-                            desc: "Reset Gemini multi-turn conversation memory and remove custom generated A2UI cards.",
-                            val: "Reset".to_string(),
-                            is_on: false,
-                            icon_id: 12,
-                            kind: 2,
-                        },
-                    ],
-                    // Tab 3: Apps & Library (6 items)
-                    3 => vec![
                         SettingRow {
                             label: "App Sort Order",
                             desc: "Order your app library alphabetically (A–Z) or by most recently launched apps first.",
@@ -6670,7 +5901,7 @@ impl AstryxTvApp {
                         },
                         SettingRow {
                             label: "Phone Companion",
-                            desc: "Control settings, upload 4K wallpapers, paste API keys, or talk to Gemini from your phone.",
+                            desc: "Control settings, upload 4K wallpapers, cast media, or manage backups from your phone.",
                             val: format!(":{}", WEB_COMPANION_PORT),
                             is_on: self.config.web_companion_enabled,
                             icon_id: 200,
@@ -8031,104 +7262,57 @@ impl AstryxTvApp {
                                 "Realistic Weather FX Overlay OFF"
                             });
                         }
-                        // Tab 2: Gemini AI
+                        // Tab 2: Apps
                         (2, 0) => {
-                            self.config.gemini_enabled = !self.config.gemini_enabled;
-                            if !self.config.gemini_enabled {
-                                self.gemini_reply.clear();
-                                self.gemini_last_id = None;
-                                self.gemini_web_last_id = None;
-                            }
-                            self.save_config();
-                            self.show_toast(if self.config.gemini_enabled {
-                                "Gemini AI ON"
-                            } else {
-                                "Gemini AI OFF"
-                            });
-                        }
-                        (2, 1) => {
-                            self.config.gemini_model =
-                                gemini::next_model(&self.config.gemini_model).to_string();
-                            self.gemini_last_id = None;
-                            self.gemini_web_last_id = None;
-                            self.save_config();
-                            self.show_toast(format!("Gemini Model: {}", self.config.gemini_model));
-                        }
-                        (2, 2) => {
-                            self.gemini_text_mode = false;
-                            self.open_modal(ActiveModal::Gemini);
-                            if !self.config.gemini_api_key.trim().is_empty() && !self.gemini_busy {
-                                self.start_gemini_voice_listen();
-                            }
-                        }
-                        (2, 3) => self.open_modal(ActiveModal::GeminiSettings),
-                        (2, 4) => {
-                            let p = "Recommend 3 great movies or shows to watch tonight with a quick spoken pitch for each.".to_string();
-                            self.gemini_prompt = p.clone();
-                            self.gemini_text_mode = false;
-                            self.open_modal(ActiveModal::Gemini);
-                            self.spawn_ask_gemini(ctx.clone(), p, false);
-                        }
-                        (2, 5) => {
-                            self.a2ui.clear_custom();
-                            self.gemini_reply.clear();
-                            self.gemini_last_id = None;
-                            self.gemini_web_last_id = None;
-                            self.a2ui_feedback =
-                                "Cleared Gemini chat & custom surfaces".to_string();
-                            self.show_toast("Cleared Gemini chat & custom surfaces");
-                        }
-                        // Tab 3: Apps
-                        (3, 0) => {
                             self.config.sort_order = match self.config.sort_order {
                                 SortOrder::Alpha => SortOrder::Recent,
                                 SortOrder::Recent => SortOrder::Alpha,
                             };
                             self.save_config();
                         }
-                        (3, 1) => {
+                        (2, 1) => {
                             self.active_folder_idx = None;
                             self.open_modal(ActiveModal::Folders);
                         }
-                        (3, 2) => {
+                        (2, 2) => {
                             self.config.show_mobile_apps = !self.config.show_mobile_apps;
                             self.save_config();
                         }
-                        (3, 3) => {
+                        (2, 3) => {
                             self.config.show_system_apps = !self.config.show_system_apps;
                             self.save_config();
                         }
-                        (3, 4) => {
+                        (2, 4) => {
                             self.config.auto_clear_ram_on_home =
                                 !self.config.auto_clear_ram_on_home;
                             self.save_config();
                         }
-                        (3, 5) => {
+                        (2, 5) => {
                             self.config.hidden_apps.clear();
                             self.save_config();
                             self.show_toast("Restored all hidden apps");
                         }
-                        // Tab 4: System
-                        (4, 0) => self.open_modal(ActiveModal::StartupOptions),
-                        (4, 1) => {
+                        // Tab 3: System
+                        (3, 0) => self.open_modal(ActiveModal::StartupOptions),
+                        (3, 1) => {
                             let ok = bridge::open_home_settings();
                             if !ok {
                                 self.show_toast("Open Android Settings → Apps → Default Home");
                             }
                         }
-                        (4, 2) => self.open_modal(ActiveModal::PowerMenu),
-                        (4, 3) => {
+                        (3, 2) => self.open_modal(ActiveModal::PowerMenu),
+                        (3, 3) => {
                             self.local_ip = bridge::get_local_ip();
                             bridge::refresh_google_cast_discovery();
                             self.spawn_refresh_cast_env(ctx.clone());
                             self.open_modal(ActiveModal::CastHub);
                         }
-                        (4, 4) => {
+                        (3, 4) => {
                             self.local_ip = bridge::get_local_ip();
                             self.open_modal(ActiveModal::PhoneCompanion);
                         }
-                        (4, 5) => self.open_modal(ActiveModal::Backup),
-                        (4, 6) => {
+                        (3, 5) => self.open_modal(ActiveModal::Backup),
+                        (3, 6) => {
                             self.open_modal(ActiveModal::Updater);
                             if matches!(
                                 self.updater_state,
@@ -8137,7 +7321,7 @@ impl AstryxTvApp {
                                 self.spawn_check_update(ctx.clone(), false);
                             }
                         }
-                        (4, 7) => self.open_modal(ActiveModal::Donate),
+                        (3, 7) => self.open_modal(ActiveModal::Donate),
                         _ => {}
                     }
                 }
@@ -8160,8 +7344,14 @@ impl AstryxTvApp {
                     ctx.input(|i| {
                         if i.key_pressed(Key::ArrowDown) && !matches.is_empty() {
                             self.modal_focus = (self.modal_focus + 1).min(matches.len() - 1);
+                            self.modal_focus_changed = true;
                         } else if i.key_pressed(Key::ArrowUp) {
-                            self.modal_focus = self.modal_focus.saturating_sub(1);
+                            if self.modal_focus == 0 {
+                                self.modal_close_focused = true;
+                            } else {
+                                self.modal_focus = self.modal_focus.saturating_sub(1);
+                                self.modal_focus_changed = true;
+                            }
                         } else if i.key_pressed(Key::Enter) {
                             if let Some(a) = matches.get(self.modal_focus) {
                                 launch_pkg = Some(a.package_name.clone());
@@ -8183,6 +7373,7 @@ impl AstryxTvApp {
                         if Self::modal_btn(ui, "Clear", false, false, accent) {
                             this.search_query.clear();
                             this.modal_focus = 0;
+                            this.modal_focus_changed = true;
                         }
                     });
                     ui.add_space(10.0);
@@ -8190,7 +7381,7 @@ impl AstryxTvApp {
                     let full_w = ui.available_width();
                     for (idx, app) in matches.iter().take(24).enumerate() {
                         this.request_icon(&app.package_name, ctx);
-                        let focused = this.modal_focus == idx;
+                        let focused = !this.modal_close_focused && this.modal_focus == idx;
                         let fill = if focused {
                             Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)
                         } else {
@@ -8202,6 +7393,10 @@ impl AstryxTvApp {
                             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24))
                         };
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, 38.0), Sense::click());
+                        if focused && this.modal_focus_changed {
+                            resp.scroll_to_me(Some(Align::Center));
+                            this.modal_focus_changed = false;
+                        }
                         let p = ui.painter();
                         p.rect_filled(rect, CornerRadius::same(10), fill);
                         p.rect_stroke(rect, CornerRadius::same(10), stroke, egui::StrokeKind::Inside);
@@ -8233,578 +7428,6 @@ impl AstryxTvApp {
                         ui.add_space(5.0);
                     }
                 });
-            }
-
-            ActiveModal::Gemini => {
-                // Pure floating Voice Orb overlay — handle BACK / Escape / Backspace directly
-                // since this overlay intentionally renders without draw_modal_shell().
-                let jni_back = bridge::take_back_pressed();
-                let key_back = ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Backspace));
-                if (jni_back || key_back) && self.last_back_handled.elapsed() > Duration::from_millis(260) {
-                    self.last_back_handled = Instant::now();
-                    self.close_modal_step();
-                    return;
-                }
-
-                // Hands-free silence VAD auto-submits when user pauses speaking.
-                if self.gemini_listening && bridge::is_voice_auto_stopped() {
-                    self.finish_gemini_voice_listen(ctx.clone());
-                } else if self.gemini_listening && !bridge::is_voice_recording() {
-                    self.gemini_listening = false;
-                }
-
-                let is_speaking = bridge::is_speaking();
-                let audio_level = if self.gemini_listening {
-                    bridge::get_voice_level()
-                } else if is_speaking {
-                    bridge::get_speak_level()
-                } else {
-                    0.0
-                };
-
-                let mut toggle_voice = false;
-                if allow_keys {
-                    ctx.input(|i| {
-                        if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                            toggle_voice = true;
-                        }
-                    });
-                }
-
-                let screen = ctx.screen_rect();
-                let accent = self.config.accent();
-                let listening_now = self.gemini_listening;
-                let busy_now = self.gemini_busy;
-                let has_key = !self.config.gemini_api_key.trim().is_empty();
-
-                // Soft full-screen vignette scrim behind the floating orb
-                egui::Area::new(egui::Id::new("gemini_orb_scrim"))
-                    .fixed_pos(screen.min)
-                    .order(egui::Order::Middle)
-                    .show(ctx, |ui| {
-                        let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                        ui.painter().rect_filled(
-                            r,
-                            CornerRadius::ZERO,
-                            Color32::from_rgba_unmultiplied(4, 7, 16, 178),
-                        );
-                        if resp.clicked() {
-                            self.close_modal_step();
-                        }
-                    });
-
-                // Floating centered Voice Orb ONLY + minimal caption/subtitle
-                egui::Area::new(egui::Id::new("gemini_orb_overlay"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .order(egui::Order::Foreground)
-                    .show(ctx, |ui| {
-                        ui.set_width(580.0);
-                        ui.vertical_centered(|ui| {
-                            let orb_resp = self.draw_gemini_voice_orb(
-                                ui,
-                                ctx,
-                                listening_now,
-                                busy_now,
-                                is_speaking,
-                                audio_level,
-                            );
-                            if orb_resp.clicked() {
-                                toggle_voice = true;
-                            }
-
-                            ui.add_space(6.0);
-                            let caption = if !has_key {
-                                "Set Gemini API key in Settings → Gemini AI"
-                            } else if listening_now {
-                                "Listening..."
-                            } else if busy_now {
-                                "Thinking..."
-                            } else if is_speaking {
-                                "Speaking..."
-                            } else {
-                                "Press OK to Speak"
-                            };
-                            ui.label(
-                                RichText::new(caption)
-                                    .font(FontId::proportional(17.0))
-                                    .strong()
-                                    .color(if listening_now {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else if !has_key {
-                                        Color32::from_rgb(251, 191, 36)
-                                    } else {
-                                        accent
-                                    }),
-                            );
-
-                            if !self.gemini_reply.is_empty() {
-                                ui.add_space(12.0);
-                                ui.label(
-                                    RichText::new(&self.gemini_reply)
-                                        .font(FontId::proportional(16.0))
-                                        .color(Color32::from_rgba_unmultiplied(240, 246, 255, 235)),
-                                );
-                            } else if !self.a2ui_feedback.is_empty()
-                                && self.a2ui_feedback.starts_with("Gemini error:")
-                            {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(&self.a2ui_feedback)
-                                        .font(FontId::proportional(13.5))
-                                        .color(Color32::from_rgb(248, 113, 113)),
-                                );
-                            }
-                        });
-                    });
-
-                if toggle_voice {
-                    if !has_key {
-                        self.open_modal(ActiveModal::GeminiSettings);
-                    } else if self.gemini_listening {
-                        self.finish_gemini_voice_listen(ctx.clone());
-                    } else if is_speaking {
-                        bridge::stop_speaking();
-                        self.start_gemini_voice_listen();
-                    } else if !self.gemini_busy {
-                        self.start_gemini_voice_listen();
-                    }
-                }
-            }
-
-            ActiveModal::GeminiSettings => {
-                const ITEM_COUNT: usize = 7;
-                let mut trigger = false;
-                if allow_keys {
-                    ctx.input(|i| {
-                        if i.key_pressed(Key::ArrowDown) {
-                            self.modal_focus = (self.modal_focus + 1).min(ITEM_COUNT - 1);
-                            self.modal_focus_changed = true;
-                        } else if i.key_pressed(Key::ArrowUp) {
-                            if self.modal_focus == 0 {
-                                self.modal_close_focused = true;
-                            } else {
-                                self.modal_focus -= 1;
-                                self.modal_focus_changed = true;
-                            }
-                        } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                            trigger = true;
-                        }
-                    });
-                }
-
-                let mut chosen: Option<usize> = if trigger {
-                    Some(self.modal_focus)
-                } else {
-                    None
-                };
-
-                let has_key = !self.config.gemini_api_key.trim().is_empty();
-                let companion_url = self.companion_url("");
-
-                self.draw_modal_shell(
-                    ctx,
-                    "Gemini AI Settings  (Up/Down move · OK select)",
-                    760.0,
-                    470.0,
-                    |this, ui, _ctx| {
-                        let accent = this.config.accent();
-                        let rows: [(&str, String, bool); ITEM_COUNT] = [
-                            (
-                                "Gemini AI & Top-Bar Icon",
-                                if this.config.gemini_enabled { "ON" } else { "OFF" }.to_string(),
-                                this.config.gemini_enabled,
-                            ),
-                            (
-                                "Gemini Model",
-                                this.config.gemini_model.clone(),
-                                true,
-                            ),
-                            (
-                                "API Key (via Phone Companion)",
-                                if has_key {
-                                    "✓ Configured ›".to_string()
-                                } else {
-                                    format!("Set at {companion_url} ›")
-                                },
-                                has_key,
-                            ),
-                            (
-                                "Send Text Prompt",
-                                if this.gemini_busy { "Thinking..." } else { "Send" }.to_string(),
-                                false,
-                            ),
-                            (
-                                "Quick Voice: What to Watch",
-                                "Run".to_string(),
-                                false,
-                            ),
-                            (
-                                "Quick Voice: Evening Briefing",
-                                "Run".to_string(),
-                                false,
-                            ),
-                            (
-                                "Clear Chat & A2UI Surfaces",
-                                "Reset".to_string(),
-                                false,
-                            ),
-                        ];
-
-                        for (idx, (label, val, is_on)) in rows.iter().enumerate() {
-                            let focused = this.modal_focus == idx;
-                            egui::Frame::NONE
-                                .fill(if focused {
-                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 10)
-                                })
-                                .stroke(if focused {
-                                    Stroke::new(1.8_f32, accent)
-                                } else {
-                                    Stroke::new(
-                                        1.0_f32,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                                    )
-                                })
-                                .corner_radius(CornerRadius::same(11))
-                                .inner_margin(egui::Margin::symmetric(14, 9))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(*label)
-                                                .font(FontId::proportional(14.0))
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        );
-                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                            let pill_fill = if focused {
-                                                accent
-                                            } else if *is_on {
-                                                Color32::from_rgba_unmultiplied(52, 211, 153, 38)
-                                            } else {
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                                            };
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new(val)
-                                                            .font(FontId::proportional(12.5))
-                                                            .strong()
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(pill_fill)
-                                                    .corner_radius(CornerRadius::same(8)),
-                                                )
-                                                .clicked()
-                                            {
-                                                this.modal_focus = idx;
-                                                chosen = Some(idx);
-                                            }
-                                        });
-                                    });
-                                });
-                            ui.add_space(5.0);
-                        }
-
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("TEXT PROMPT")
-                                .font(FontId::proportional(10.5))
-                                .strong()
-                                .color(Color32::from_rgb(160, 178, 204)),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut this.gemini_prompt)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Type a prompt for Send Text Prompt above..."),
-                        );
-                        if !this.a2ui_feedback.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(&this.a2ui_feedback)
-                                    .font(FontId::proportional(12.5))
-                                    .color(accent)
-                                    .strong(),
-                            );
-                        }
-                    },
-                );
-
-                if let Some(act) = chosen {
-                    match act {
-                        0 => {
-                            self.config.gemini_enabled = !self.config.gemini_enabled;
-                            if !self.config.gemini_enabled {
-                                self.gemini_reply.clear();
-                                self.gemini_last_id = None;
-                                self.gemini_web_last_id = None;
-                            }
-                            self.save_config();
-                            self.show_toast(if self.config.gemini_enabled {
-                                "Gemini AI ON"
-                            } else {
-                                "Gemini AI OFF"
-                            });
-                        }
-                        1 => {
-                            self.config.gemini_model =
-                                gemini::next_model(&self.config.gemini_model).to_string();
-                            self.gemini_last_id = None;
-                            self.gemini_web_last_id = None;
-                            self.save_config();
-                            self.show_toast(format!("Gemini Model: {}", self.config.gemini_model));
-                        }
-                        2 => {
-                            self.local_ip = bridge::get_local_ip();
-                            self.open_modal(ActiveModal::PhoneCompanion);
-                        }
-                        3 => {
-                            let p = self.gemini_prompt.trim().to_string();
-                            if !p.is_empty() {
-                                self.gemini_text_mode = false;
-                                self.open_modal(ActiveModal::Gemini);
-                                self.spawn_ask_gemini(ctx.clone(), p, false);
-                            }
-                        }
-                        4 => {
-                            let p = "Recommend 3 great movies or shows to watch tonight with a quick spoken pitch for each.".to_string();
-                            self.gemini_prompt = p.clone();
-                            self.gemini_text_mode = false;
-                            self.open_modal(ActiveModal::Gemini);
-                            self.spawn_ask_gemini(ctx.clone(), p, false);
-                        }
-                        5 => {
-                            let p = "Give me a warm, concise evening TV briefing based on my current time, city, and weather.".to_string();
-                            self.gemini_prompt = p.clone();
-                            self.gemini_text_mode = false;
-                            self.open_modal(ActiveModal::Gemini);
-                            self.spawn_ask_gemini(ctx.clone(), p, false);
-                        }
-                        _ => {
-                            self.a2ui.clear_custom();
-                            self.gemini_reply.clear();
-                            self.gemini_last_id = None;
-                            self.gemini_web_last_id = None;
-                            self.a2ui_feedback = "Cleared Gemini chat & custom surfaces".to_string();
-                            self.show_toast("Cleared Gemini chat & custom surfaces");
-                        }
-                    }
-                }
-            }
-
-            ActiveModal::A2ui => {
-                let mut trigger_btn = false;
-                if allow_keys {
-                    ctx.input(|i| {
-                        if i.key_pressed(Key::ArrowLeft) {
-                            self.modal_focus = self.modal_focus.saturating_sub(1);
-                        } else if i.key_pressed(Key::ArrowRight) {
-                            self.modal_focus = (self.modal_focus + 1).min(4);
-                        } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
-                            trigger_btn = true;
-                        }
-                    });
-                }
-                if trigger_btn {
-                    match self.modal_focus {
-                        0 => {
-                            let p = self.gemini_prompt.trim().to_string();
-                            if !p.is_empty() {
-                                self.spawn_ask_gemini(ctx.clone(), p, false);
-                            }
-                        }
-                        1 => {
-                            let p = self.gemini_prompt.trim().to_string();
-                            let prompt = if p.is_empty() {
-                                "Create a Tonight on TV dashboard shelf".to_string()
-                            } else {
-                                p
-                            };
-                            self.spawn_gemini_a2ui(ctx.clone(), prompt);
-                        }
-                        2 => {
-                            self.config.gemini_model =
-                                gemini::next_model(&self.config.gemini_model).to_string();
-                            self.gemini_last_id = None;
-                            self.gemini_web_last_id = None;
-                            self.save_config();
-                            self.a2ui_feedback =
-                                format!("Switched Gemini model to {}", self.config.gemini_model);
-                        }
-                        3 => match self.a2ui.process_json(&self.a2ui_input) {
-                            Ok(n) => {
-                                self.a2ui_feedback =
-                                    format!("✓ Applied {n} A2UI v1.0 message(s) natively in Rust");
-                            }
-                            Err(e) => {
-                                self.a2ui_feedback = format!("Error: {e}");
-                            }
-                        },
-                        _ => {
-                            self.a2ui.clear_custom();
-                            self.gemini_reply.clear();
-                            self.gemini_last_id = None;
-                            self.gemini_web_last_id = None;
-                            self.a2ui_feedback = "Cleared Gemini chat & custom surfaces".to_string();
-                        }
-                    }
-                }
-
-                let mut ask_clicked = false;
-                let mut a2ui_clicked = false;
-                let mut model_clicked = false;
-                let model_lbl = format!("Model: {}", self.config.gemini_model);
-                let gemini_on = self.config.gemini_enabled;
-                let has_key = !self.config.gemini_api_key.trim().is_empty();
-                let companion_url = self.companion_url("");
-
-                self.draw_modal_shell(
-                    ctx,
-                    if gemini_on {
-                        "✨ Gemini AI & A2UI Studio  (Left/Right select · OK run)"
-                    } else {
-                        "A2UI v1.0 Native Surface Studio  (Gemini AI disabled in Settings)"
-                    },
-                    800.0,
-                    480.0,
-                    |this, ui, _ctx| {
-                        let accent = this.config.accent();
-                        if !gemini_on {
-                            ui.label(
-                                RichText::new("Gemini AI is disabled — enable it in Settings → Gemini AI")
-                                    .color(Color32::from_rgb(251, 191, 36))
-                                    .strong(),
-                            );
-                            ui.add_space(4.0);
-                        } else if !has_key {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Add your Gemini API key via Phone Companion ({companion_url})"
-                                ))
-                                .color(Color32::from_rgb(251, 191, 36))
-                                .strong(),
-                            );
-                            ui.add_space(4.0);
-                        }
-
-                        ui.horizontal_wrapped(|ui| {
-                            let ask_lbl = if this.gemini_busy {
-                                "✨ Thinking..."
-                            } else {
-                                "✨ Ask Gemini"
-                            };
-                            if Self::modal_btn(ui, ask_lbl, true, this.modal_focus == 0, accent) {
-                                this.modal_focus = 0;
-                                ask_clicked = true;
-                            }
-                            if Self::modal_btn(ui, "🧩 Build A2UI Shelf", false, this.modal_focus == 1, accent) {
-                                this.modal_focus = 1;
-                                a2ui_clicked = true;
-                            }
-                            if Self::modal_btn(ui, &model_lbl, false, this.modal_focus == 2, accent) {
-                                this.modal_focus = 2;
-                                model_clicked = true;
-                            }
-                            if Self::modal_btn(ui, "Inject JSON", false, this.modal_focus == 3, accent) {
-                                this.modal_focus = 3;
-                                match this.a2ui.process_json(&this.a2ui_input) {
-                                    Ok(n) => {
-                                        this.a2ui_feedback =
-                                            format!("✓ Applied {n} A2UI v1.0 message(s) natively in Rust");
-                                    }
-                                    Err(e) => {
-                                        this.a2ui_feedback = format!("Error: {e}");
-                                    }
-                                }
-                            }
-                            if Self::modal_btn(ui, "Clear", false, this.modal_focus == 4, accent) {
-                                this.modal_focus = 4;
-                                this.a2ui.clear_custom();
-                                this.gemini_reply.clear();
-                                this.gemini_last_id = None;
-                                this.gemini_web_last_id = None;
-                                this.a2ui_feedback = "Cleared Gemini chat & custom surfaces".to_string();
-                            }
-                        });
-
-                        if !this.a2ui_feedback.is_empty() {
-                            ui.add_space(6.0);
-                            ui.label(RichText::new(&this.a2ui_feedback).color(accent).strong());
-                        }
-
-                        ui.add_space(6.0);
-                        ui.label(
-                            RichText::new("GEMINI PROMPT")
-                                .font(FontId::proportional(11.0))
-                                .strong()
-                                .color(Color32::from_rgb(160, 178, 204)),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut this.gemini_prompt)
-                                .desired_width(f32::INFINITY)
-                                .hint_text("Ask Gemini anything or describe a TV shelf..."),
-                        );
-
-                        if !this.gemini_reply.is_empty() {
-                            ui.add_space(8.0);
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 195))
-                                .stroke(Stroke::new(1.0_f32, accent))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::same(12))
-                                .show(ui, |ui| {
-                                    ScrollArea::vertical()
-                                        .max_height(150.0)
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(&this.gemini_reply)
-                                                    .font(FontId::proportional(14.5))
-                                                    .color(Color32::WHITE),
-                                            );
-                                        });
-                                });
-                        }
-
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new("A2UI v1.0 PAYLOAD")
-                                .font(FontId::proportional(11.0))
-                                .strong()
-                                .color(Color32::from_rgb(160, 178, 204)),
-                        );
-                        ui.add(
-                            egui::TextEdit::multiline(&mut this.a2ui_input)
-                                .desired_rows(5)
-                                .desired_width(f32::INFINITY)
-                                .code_editor(),
-                        );
-                    },
-                );
-
-                if ask_clicked {
-                    let p = self.gemini_prompt.trim().to_string();
-                    if !p.is_empty() {
-                        self.spawn_ask_gemini(ctx.clone(), p, false);
-                    }
-                }
-                if a2ui_clicked {
-                    let p = self.gemini_prompt.trim().to_string();
-                    let prompt = if p.is_empty() {
-                        "Create a Tonight on TV dashboard shelf".to_string()
-                    } else {
-                        p
-                    };
-                    self.spawn_gemini_a2ui(ctx.clone(), prompt);
-                }
-                if model_clicked {
-                    self.config.gemini_model =
-                        gemini::next_model(&self.config.gemini_model).to_string();
-                    self.gemini_last_id = None;
-                    self.gemini_web_last_id = None;
-                    self.save_config();
-                    self.a2ui_feedback =
-                        format!("Switched Gemini model to {}", self.config.gemini_model);
-                }
             }
 
             ActiveModal::AppContext(pkg) => {
@@ -8850,8 +7473,14 @@ impl AstryxTvApp {
                     ctx.input(|i| {
                         if i.key_pressed(Key::ArrowDown) {
                             self.modal_focus = (self.modal_focus + 1).min(actions.len() - 1);
+                            self.modal_focus_changed = true;
                         } else if i.key_pressed(Key::ArrowUp) {
-                            self.modal_focus = self.modal_focus.saturating_sub(1);
+                            if self.modal_focus == 0 {
+                                self.modal_close_focused = true;
+                            } else {
+                                self.modal_focus -= 1;
+                                self.modal_focus_changed = true;
+                            }
                         } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                             chosen = Some(actions[self.modal_focus].0);
                         }
@@ -8872,84 +7501,80 @@ impl AstryxTvApp {
                         );
                         ui.add_space(8.0);
 
-                        egui::ScrollArea::vertical()
-                            .id_salt("app_options_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let full_w = ui.available_width();
-                                for (idx, (id, label)) in actions.iter().enumerate() {
-                                    let focused = this.modal_focus == idx;
-                                    let is_uninstall = *id == "uninstall";
-                                    let is_force_stop = *id == "force_stop";
-                                    let fill = if focused {
-                                        if is_uninstall {
-                                            Color32::from_rgba_unmultiplied(239, 68, 68, 95)
-                                        } else if is_force_stop {
-                                            Color32::from_rgba_unmultiplied(249, 115, 22, 92)
-                                        } else {
-                                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)
-                                        }
-                                    } else if is_uninstall {
-                                        Color32::from_rgba_unmultiplied(239, 68, 68, 22)
-                                    } else if is_force_stop {
-                                        Color32::from_rgba_unmultiplied(249, 115, 22, 22)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 16)
-                                    };
-                                    let stroke = if focused {
-                                        if is_uninstall {
-                                            Stroke::new(2.0_f32, Color32::from_rgb(248, 113, 113))
-                                        } else if is_force_stop {
-                                            Stroke::new(2.0_f32, Color32::from_rgb(251, 146, 60))
-                                        } else {
-                                            Stroke::new(2.0_f32, accent)
-                                        }
-                                    } else if is_uninstall {
-                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 70))
-                                    } else if is_force_stop {
-                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 146, 60, 70))
-                                    } else {
-                                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
-                                    };
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, 34.0), Sense::click());
-                                    if focused {
-                                        resp.scroll_to_me(Some(egui::Align::Center));
-                                    }
-                                    let p = ui.painter();
-                                    p.rect_filled(rect, CornerRadius::same(10), fill);
-                                    p.rect_stroke(rect, CornerRadius::same(10), stroke, egui::StrokeKind::Inside);
-
-                                    let ic_c = Pos2::new(rect.left() + 22.0, rect.center().y);
-                                    let ic_col = if is_uninstall {
-                                        Color32::from_rgb(248, 113, 113)
-                                    } else if is_force_stop {
-                                        Color32::from_rgb(251, 146, 60)
-                                    } else if *id == "pin" {
-                                        Color32::from_rgb(250, 204, 21)
-                                    } else {
-                                        Color32::WHITE
-                                    };
-                                    Self::draw_action_icon(p, ic_c, id, ic_col);
-                                    let txt_col = if is_uninstall {
-                                        Color32::from_rgb(254, 202, 202)
-                                    } else if is_force_stop {
-                                        Color32::from_rgb(254, 215, 170)
-                                    } else {
-                                        Color32::WHITE
-                                    };
-                                    p.text(
-                                        Pos2::new(rect.left() + 42.0, rect.center().y),
-                                        Align2::LEFT_CENTER,
-                                        label.as_str(),
-                                        FontId::proportional(14.0),
-                                        txt_col,
-                                    );
-                                    if resp.clicked() {
-                                        chosen = Some(*id);
-                                    }
-                                    ui.add_space(5.0);
+                        let full_w = ui.available_width();
+                        for (idx, (id, label)) in actions.iter().enumerate() {
+                            let focused = !this.modal_close_focused && this.modal_focus == idx;
+                            let is_uninstall = *id == "uninstall";
+                            let is_force_stop = *id == "force_stop";
+                            let fill = if focused {
+                                if is_uninstall {
+                                    Color32::from_rgba_unmultiplied(239, 68, 68, 95)
+                                } else if is_force_stop {
+                                    Color32::from_rgba_unmultiplied(249, 115, 22, 92)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 85)
                                 }
-                            });
+                            } else if is_uninstall {
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 22)
+                            } else if is_force_stop {
+                                Color32::from_rgba_unmultiplied(249, 115, 22, 22)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                            };
+                            let stroke = if focused {
+                                if is_uninstall {
+                                    Stroke::new(2.0_f32, Color32::from_rgb(248, 113, 113))
+                                } else if is_force_stop {
+                                    Stroke::new(2.0_f32, Color32::from_rgb(251, 146, 60))
+                                } else {
+                                    Stroke::new(2.0_f32, accent)
+                                }
+                            } else if is_uninstall {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(248, 113, 113, 70))
+                            } else if is_force_stop {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 146, 60, 70))
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
+                            };
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::new(full_w, 34.0), Sense::click());
+                            if focused && this.modal_focus_changed {
+                                resp.scroll_to_me(Some(egui::Align::Center));
+                                this.modal_focus_changed = false;
+                            }
+                            let p = ui.painter();
+                            p.rect_filled(rect, CornerRadius::same(10), fill);
+                            p.rect_stroke(rect, CornerRadius::same(10), stroke, egui::StrokeKind::Inside);
+
+                            let ic_c = Pos2::new(rect.left() + 22.0, rect.center().y);
+                            let ic_col = if is_uninstall {
+                                Color32::from_rgb(248, 113, 113)
+                            } else if is_force_stop {
+                                Color32::from_rgb(251, 146, 60)
+                            } else if *id == "pin" {
+                                Color32::from_rgb(250, 204, 21)
+                            } else {
+                                Color32::WHITE
+                            };
+                            Self::draw_action_icon(p, ic_c, id, ic_col);
+                            let txt_col = if is_uninstall {
+                                Color32::from_rgb(254, 202, 202)
+                            } else if is_force_stop {
+                                Color32::from_rgb(254, 215, 170)
+                            } else {
+                                Color32::WHITE
+                            };
+                            p.text(
+                                Pos2::new(rect.left() + 42.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label.as_str(),
+                                FontId::proportional(14.0),
+                                txt_col,
+                            );
+                            if resp.clicked() {
+                                chosen = Some(*id);
+                            }
+                            ui.add_space(5.0);
+                        }
                     },
                 );
 
@@ -10117,11 +8742,13 @@ impl AstryxTvApp {
                             ctx.input(|i| {
                                 if i.key_pressed(Key::ArrowDown) && !f_apps.is_empty() {
                                     self.modal_focus = (self.modal_focus + 1).min(f_apps.len() - 1);
+                                    self.modal_focus_changed = true;
                                 } else if i.key_pressed(Key::ArrowUp) {
                                     if self.modal_focus == 0 {
                                         self.modal_close_focused = true;
                                     } else {
                                         self.modal_focus -= 1;
+                                        self.modal_focus_changed = true;
                                     }
                                 } else if (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
                                     && self.modal_focus < f_apps.len()
@@ -10138,10 +8765,14 @@ impl AstryxTvApp {
                             |this, ui, _ctx| {
                                 let accent = this.config.accent();
                                 for (idx, app) in f_apps.iter().enumerate() {
-                                    let focused = this.modal_focus == idx;
+                                    let focused = !this.modal_close_focused && this.modal_focus == idx;
                                     let w = ui.available_width();
                                     let (rect, resp) =
                                         ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
+                                    if focused && this.modal_focus_changed {
+                                        resp.scroll_to_me(Some(Align::Center));
+                                        this.modal_focus_changed = false;
+                                    }
                                     let p = ui.painter();
                                     p.rect_filled(
                                         rect,
@@ -10193,11 +8824,13 @@ impl AstryxTvApp {
                         ctx.input(|i| {
                             if i.key_pressed(Key::ArrowDown) && !folders.is_empty() {
                                 self.modal_focus = (self.modal_focus + 1).min(folders.len() - 1);
+                                self.modal_focus_changed = true;
                             } else if i.key_pressed(Key::ArrowUp) {
                                 if self.modal_focus == 0 {
                                     self.modal_close_focused = true;
                                 } else {
                                     self.modal_focus -= 1;
+                                    self.modal_focus_changed = true;
                                 }
                             } else if (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))
                                 && self.modal_focus < folders.len()
@@ -10233,10 +8866,14 @@ impl AstryxTvApp {
                                 });
                             } else {
                                 for (idx, f) in folders.iter().enumerate() {
-                                    let focused = this.modal_focus == idx;
+                                    let focused = !this.modal_close_focused && this.modal_focus == idx;
                                     let w = ui.available_width();
                                     let (rect, resp) =
                                         ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
+                                    if focused && this.modal_focus_changed {
+                                        resp.scroll_to_me(Some(Align::Center));
+                                        this.modal_focus_changed = false;
+                                    }
                                     let p = ui.painter();
                                     p.rect_filled(
                                         rect,
@@ -10300,11 +8937,13 @@ impl AstryxTvApp {
                     ctx.input(|i| {
                         if i.key_pressed(Key::ArrowDown) {
                             self.modal_focus = (self.modal_focus + 1).min(3);
+                            self.modal_focus_changed = true;
                         } else if i.key_pressed(Key::ArrowUp) {
                             if self.modal_focus == 0 {
                                 self.modal_close_focused = true;
                             } else {
                                 self.modal_focus -= 1;
+                                self.modal_focus_changed = true;
                             }
                         } else if i.key_pressed(Key::Enter) || i.key_pressed(Key::Space) {
                             action = Some(self.modal_focus);
@@ -10363,6 +9002,10 @@ impl AstryxTvApp {
                                     });
                                 })
                                 .response;
+                            if focused && this.modal_focus_changed {
+                                resp.scroll_to_me(Some(Align::Center));
+                                this.modal_focus_changed = false;
+                            }
                             if resp.clicked() {
                                 action = Some(idx);
                             }
@@ -10742,6 +9385,10 @@ impl AstryxTvApp {
                                             });
                                         })
                                         .response;
+                                    if focused && this.modal_focus_changed {
+                                        resp.scroll_to_me(Some(Align::Center));
+                                        this.modal_focus_changed = false;
+                                    }
                                     if resp.clicked() {
                                         this.modal_focus = idx;
                                         action = Some(idx);
@@ -10957,7 +9604,7 @@ impl AstryxTvApp {
                                                 ui.add_space(3.0);
                                                 ui.label(
                                                     RichText::new(
-                                                        "Scan from iPhone or Android to push video URLs, HLS streams, or 4K photos straight to this TV.",
+                                                        "Scan from iPhone or Android to push direct HTTPS video URLs or 4K photos straight to this TV.",
                                                     )
                                                     .font(FontId::proportional(10.0))
                                                     .color(Color32::from_rgb(180, 198, 224)),
@@ -11040,7 +9687,7 @@ impl AstryxTvApp {
                         4 => {
                             if is_casting_now {
                                 bridge::cast_stop();
-                                bridge::airplay_audio_stop();
+                                crate::airplay::stop_active_audio_session();
                                 self.spawn_refresh_cast_env(ctx.clone());
                                 self.show_toast("Stopped active Cast session");
                             } else {
@@ -11229,13 +9876,11 @@ impl AstryxTvApp {
                             self.show_toast("Phone Companion Server ON");
                         } else {
                             self.web_companion.stop();
-                            self.gemini_web_last_id = None;
                             self.show_toast("Phone Companion Server OFF");
                         }
                         self.save_config();
                     } else {
                         let _ = self.web_companion.rotate_token();
-                        self.gemini_web_last_id = None;
                         self.show_toast("Rotated pairing token — rescan QR code");
                     }
                 }
@@ -11305,7 +9950,7 @@ impl AstryxTvApp {
                         if raw.is_empty() {
                             self.show_toast("No backup file found yet");
                         } else if let Ok(cfg) = serde_json::from_str::<LauncherConfig>(&raw) {
-                            self.apply_restored_config(cfg, ctx, false);
+                            self.apply_restored_config(cfg, ctx);
                             self.show_toast("✓ Restored launcher backup!");
                             self.close_modal_step();
                         } else {
@@ -11445,6 +10090,10 @@ impl AstryxTvApp {
                                     });
                                 })
                                 .response;
+                            if focused && this.modal_focus_changed {
+                                resp.scroll_to_me(Some(Align::Center));
+                                this.modal_focus_changed = false;
+                            }
                             if resp.clicked() {
                                 this.modal_focus = idx;
                                 apply_idx = Some(idx);
@@ -11517,7 +10166,6 @@ impl AstryxTvApp {
     }
     fn draw_zenith_home(&mut self, ctx: &egui::Context, visible: &[TvAppInfo]) {
         let accent = self.config.accent();
-        let dock_fill = self.config.dock_fill();
         let screen = ctx.screen_rect();
 
         // 1. Top-Left Date, Time & Weather Pill + Top-Right Quick Icons Capsule
@@ -11538,268 +10186,224 @@ impl AstryxTvApp {
             );
         }
 
-        // 2. Open Horizon Center: Active App Title & Optional A2UI Surfaces
+        // 2. Vertically Centered Floating Circular App Icons (no spotlight title & no outer pill box)
         let focused_idx = match self.focus {
             FocusTarget::App(i) if i < visible.len() => Some(i),
             _ => None,
         };
-        if let Some(idx) = focused_idx {
-            let app = &visible[idx];
-            let is_fav = self.config.favorites.contains(&app.package_name);
-            egui::Area::new(egui::Id::new("zenith_hero_title"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -178.0))
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        if is_fav {
-                            ui.label(
-                                RichText::new(format!(
-                                    "PINNED FAVORITE  •  {} of {}",
-                                    idx + 1,
-                                    visible.len()
-                                ))
-                                .font(FontId::proportional(11.5))
-                                .strong()
-                                .color(accent),
-                            );
-                            ui.add_space(2.0);
-                        }
-                        ui.label(
-                            RichText::new(self.display_label(app))
-                                .font(FontId::proportional(32.0))
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                    });
-                });
-        }
-
-        // Optional A2UI Surfaces in center-top horizon if injected
-        if !self.a2ui.surfaces.is_empty() {
-            egui::Area::new(egui::Id::new("zenith_a2ui_area"))
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 86.0))
-                .order(egui::Order::Middle)
-                .show(ctx, |ui| {
-                    ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            self.draw_a2ui_surfaces(ui);
-                        });
-                });
-        }
-
-        // 3. Floating Liquid-Glass Bottom Dock with Shared-Element Sliding Halo
-        let icon_d = (self.config.icon_size.px() * 0.84).clamp(54.0, 74.0);
-        let slot_w = icon_d + 28.0;
+        let icon_d = (self.config.icon_size.px() * 0.94).clamp(60.0, 82.0);
+        let slot_w = icon_d + 30.0;
         let slot_h = if self.config.show_labels {
-            icon_d + 36.0
+            icon_d + 44.0
         } else {
-            icon_d + 16.0
+            icon_d + 24.0
         };
-        let dock_max_w = (screen.width() - 56.0).max(320.0);
+        let gap = 8.0_f32;
+        let strip_max_w = (screen.width() - 56.0).max(320.0);
         let mut to_launch: Option<String> = None;
         let mut to_context: Option<String> = None;
 
         egui::Area::new(egui::Id::new("zenith_bottom_dock"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -44.0))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .order(egui::Order::Middle)
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(dock_fill)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 44),
-                    ))
-                    .corner_radius(CornerRadius::same(32))
-                    .inner_margin(egui::Margin::symmetric(16, 10))
-                    .show(ui, |ui| {
-                        ui.set_max_width(dock_max_w);
-                        ScrollArea::horizontal()
-                            .id_salt("zenith_dock_scroll")
-                            .auto_shrink([true, true])
-                            .show(ui, |ui| {
-                                let total_w = (visible.len() as f32 * (slot_w + 6.0)).max(slot_w);
-                                let (strip_rect, _) =
-                                    ui.allocate_exact_size(Vec2::new(total_w, slot_h), Sense::hover());
+                ui.set_max_width(strip_max_w);
+                if visible.is_empty() {
+                    ui.label(
+                        RichText::new("Loading installed Android TV apps...")
+                            .font(FontId::proportional(15.0))
+                            .color(Color32::from_rgb(200, 214, 235)),
+                    );
+                } else {
+                    ScrollArea::horizontal()
+                        .id_salt("zenith_dock_scroll")
+                        .auto_shrink([true, true])
+                        .show(ui, |ui| {
+                            let pad_x = 16.0_f32;
+                            let total_w = (visible.len() as f32 * slot_w
+                                + visible.len().saturating_sub(1) as f32 * gap
+                                + pad_x * 2.0)
+                                .max(slot_w + pad_x * 2.0);
+                            let (strip_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(total_w, slot_h), Sense::hover());
 
-                                // Shared-element sliding liquid-glass halo behind focused icon!
-                                if let Some(fidx) = focused_idx {
-                                    let target_x = strip_rect.left()
-                                        + fidx as f32 * (slot_w + 6.0)
-                                        + slot_w * 0.5;
-                                    let anim_x = ctx.animate_value_with_time(
-                                        egui::Id::new("zenith_sliding_halo_x"),
-                                        target_x,
-                                        0.065,
-                                    );
-                                    let halo_rect = Rect::from_center_size(
-                                        Pos2::new(anim_x, strip_rect.center().y),
-                                        Vec2::new(slot_w - 2.0, slot_h),
-                                    );
-                                    let p = ui.painter();
-                                    p.rect_filled(
-                                        halo_rect,
-                                        CornerRadius::same(22),
-                                        Color32::from_rgba_unmultiplied(
-                                            accent.r(),
-                                            accent.g(),
-                                            accent.b(),
-                                            52,
-                                        ),
-                                    );
-                                    p.rect_stroke(
-                                        halo_rect,
-                                        CornerRadius::same(22),
-                                        Stroke::new(2.0_f32, accent),
-                                        egui::StrokeKind::Inside,
-                                    );
+                            // Draw each floating circular app icon with liquid-glass circular border
+                            for (idx, app) in visible.iter().enumerate() {
+                                self.request_icon(&app.package_name, ctx);
+                                let x0 = strip_rect.left() + pad_x + idx as f32 * (slot_w + gap);
+                                let slot_rect = Rect::from_min_size(
+                                    Pos2::new(x0, strip_rect.top()),
+                                    Vec2::new(slot_w, slot_h),
+                                );
+                                let resp = ui.interact(
+                                    slot_rect,
+                                    egui::Id::new(("zenith_slot", idx)),
+                                    Sense::click(),
+                                );
+                                let is_focused = self.modal == ActiveModal::None
+                                    && self.focus == FocusTarget::App(idx);
+                                if is_focused && self.focus_changed {
+                                    ui.scroll_to_rect(slot_rect.expand(44.0), Some(Align::Center));
+                                    self.focus_changed = false;
                                 }
 
-                                // Draw each circular app icon inside the strip
-                                for (idx, app) in visible.iter().enumerate() {
-                                    self.request_icon(&app.package_name, ctx);
-                                    let x0 = strip_rect.left() + idx as f32 * (slot_w + 6.0);
-                                    let slot_rect = Rect::from_min_size(
-                                        Pos2::new(x0, strip_rect.top()),
-                                        Vec2::new(slot_w, slot_h),
-                                    );
-                                    let resp = ui.interact(
-                                        slot_rect,
-                                        egui::Id::new(("zenith_slot", idx)),
-                                        Sense::click(),
-                                    );
-                                    let is_focused = self.modal == ActiveModal::None
-                                        && self.focus == FocusTarget::App(idx);
-                                    if is_focused && self.focus_changed {
-                                        ui.scroll_to_rect(slot_rect.expand(36.0), Some(Align::Center));
-                                        self.focus_changed = false;
-                                    }
+                                let t = ctx.animate_bool_with_time(
+                                    egui::Id::new(("zenith_tile_lift", idx)),
+                                    is_focused,
+                                    0.065,
+                                );
+                                // Elastic Magnetic Wave: gently lift & scale immediate neighbors
+                                let is_neighbor = self.config.focus_anim == FocusAnimStyle::MagneticWave
+                                    && focused_idx
+                                        .map(|fi| fi.abs_diff(idx) == 1)
+                                        .unwrap_or(false);
+                                let nt = ctx.animate_bool_with_time(
+                                    egui::Id::new(("zenith_wave_n", idx)),
+                                    is_neighbor,
+                                    0.08,
+                                );
+                                let (float_y, breath) = self.resting_focus_motion(is_focused, t);
+                                let base_center = Pos2::new(
+                                    slot_rect.center().x,
+                                    slot_rect.top() + icon_d * 0.5 + 12.0 - t * 4.5 - nt * 2.0,
+                                );
+                                let center = Pos2::new(base_center.x, base_center.y - float_y);
+                                let radius = icon_d * (0.45 + t * 0.072 + nt * 0.03 + breath * 0.008);
+                                let p = ui.painter();
 
-                                    let t = ctx.animate_bool_with_time(
-                                        egui::Id::new(("zenith_tile_lift", idx)),
-                                        is_focused,
-                                        0.065,
-                                    );
-                                    // Elastic Magnetic Wave: gently lift & scale immediate neighbors in Zenith dock
-                                    let is_neighbor = self.config.focus_anim == FocusAnimStyle::MagneticWave
-                                        && focused_idx
-                                            .map(|fi| fi.abs_diff(idx) == 1)
-                                            .unwrap_or(false);
-                                    let nt = ctx.animate_bool_with_time(
-                                        egui::Id::new(("zenith_wave_n", idx)),
-                                        is_neighbor,
-                                        0.08,
-                                    );
-                                    let (float_y, breath) = self.resting_focus_motion(is_focused, t);
-                                    let base_center = Pos2::new(
-                                        slot_rect.center().x,
-                                        slot_rect.top() + icon_d * 0.5 + 8.0 - t * 4.0 - nt * 2.0,
-                                    );
-                                    let center = Pos2::new(base_center.x, base_center.y - float_y);
-                                    let radius = icon_d * (0.46 + t * 0.065 + nt * 0.03 + breath * 0.008);
-                                    let p = ui.painter();
+                                // Grounded soft drop shadow so floating icons pop cleanly off any wallpaper
+                                p.circle_filled(
+                                    base_center + Vec2::new(0.0, 5.0 + t * 2.5),
+                                    radius + 3.0 + breath * 1.6,
+                                    Color32::from_rgba_unmultiplied(
+                                        0,
+                                        0,
+                                        0,
+                                        (105.0 + t * 42.0 - breath * 14.0) as u8,
+                                    ),
+                                );
 
-                                    // Breathing resting aura + active focus animation effect
+                                // Soft frosted-glass outer bezel cushion around every circular icon
+                                p.circle_filled(
+                                    center,
+                                    radius + 3.6,
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        255,
+                                        255,
+                                        if is_focused { 41 } else { 30 },
+                                    ),
+                                );
+
+                                // Vibrant focus glow + breathing aura
+                                if t > 0.01 {
                                     if breath > 0.01 {
                                         p.circle_filled(
                                             center,
-                                            radius + 7.5 + breath * 3.5,
+                                            radius + 11.0 + breath * 3.8,
                                             Color32::from_rgba_unmultiplied(
                                                 accent.r(),
                                                 accent.g(),
                                                 accent.b(),
-                                                (breath * 42.0) as u8,
+                                                (breath * 40.0) as u8,
                                             ),
                                         );
                                     }
-                                    self.draw_focus_effects(ctx, p, center, radius, is_focused, accent);
-
-                                    // Grounded drop shadow
                                     p.circle_filled(
-                                        base_center + Vec2::new(0.0, 4.0 + t * 2.5),
-                                        radius + 1.0 + breath * 1.8,
+                                        center,
+                                        radius + 7.0 * t + breath * 1.6,
                                         Color32::from_rgba_unmultiplied(
-                                            0,
-                                            0,
-                                            0,
-                                            (85.0 + t * 48.0 - breath * 14.0) as u8,
+                                            accent.r(),
+                                            accent.g(),
+                                            accent.b(),
+                                            (t * 78.0 + breath * 22.0) as u8,
                                         ),
                                     );
+                                }
+                                self.draw_focus_effects(ctx, p, center, radius + 3.0, is_focused, accent);
 
-                                    if let Some(tex) = self.icon_textures.get(&app.package_name) {
-                                        p.image(
-                                            tex.id(),
-                                            Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::WHITE,
-                                        );
-                                    } else {
-                                        p.circle_filled(center, radius, Color32::from_rgb(36, 46, 68));
-                                        let initial = app
-                                            .label
-                                            .chars()
-                                            .next()
-                                            .unwrap_or('A')
-                                            .to_uppercase()
-                                            .to_string();
-                                        p.text(
-                                            center,
-                                            Align2::CENTER_CENTER,
-                                            initial,
-                                            FontId::proportional(radius * 0.72),
-                                            Color32::WHITE,
-                                        );
-                                    }
-
-                                    p.circle_stroke(
+                                if let Some(tex) = self.icon_textures.get(&app.package_name) {
+                                    p.image(
+                                        tex.id(),
+                                        Rect::from_center_size(center, Vec2::splat(radius * 2.0)),
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    p.circle_filled(center, radius, Color32::from_rgb(36, 46, 68));
+                                    let initial = app
+                                        .label
+                                        .chars()
+                                        .next()
+                                        .unwrap_or('A')
+                                        .to_uppercase()
+                                        .to_string();
+                                    p.text(
                                         center,
-                                        radius,
+                                        Align2::CENTER_CENTER,
+                                        initial,
+                                        FontId::proportional(radius * 0.72),
+                                        Color32::WHITE,
+                                    );
+                                }
+
+                                // Crisp translucent liquid-glass circular border + specular catchlight
+                                Self::draw_circular_glass_rim(p, center, radius, is_focused, accent);
+                                self.draw_resting_focus_overlay(
+                                    ctx,
+                                    p,
+                                    center,
+                                    radius + 3.2,
+                                    is_focused,
+                                    t,
+                                    accent,
+                                );
+
+                                // Golden star dot badge on top-right of pinned favorite icons
+                                if self.config.favorites.contains(&app.package_name) {
+                                    let glass_r = radius + 3.2;
+                                    let badge_c = center + Vec2::new(glass_r * 0.68, -glass_r * 0.68);
+                                    p.circle_filled(badge_c, 6.2, Color32::from_rgb(16, 20, 32));
+                                    p.circle_filled(badge_c, 4.4, Color32::from_rgb(250, 204, 21));
+                                }
+
+                                if self.config.show_labels {
+                                    let mut lbl = self.display_label(app);
+                                    if lbl.chars().count() > 12 {
+                                        lbl = format!("{}…", lbl.chars().take(11).collect::<String>());
+                                    }
+                                    let lbl_pos = Pos2::new(slot_rect.center().x, center.y + radius + 16.0);
+                                    let lbl_font = FontId::proportional(if is_focused { 12.0 } else { 11.0 });
+                                    p.text(
+                                        lbl_pos + Vec2::new(0.0, 1.4),
+                                        Align2::CENTER_CENTER,
+                                        &lbl,
+                                        lbl_font.clone(),
+                                        Color32::from_rgba_unmultiplied(0, 0, 0, 190),
+                                    );
+                                    p.text(
+                                        lbl_pos,
+                                        Align2::CENTER_CENTER,
+                                        lbl,
+                                        lbl_font,
                                         if is_focused {
-                                            Stroke::new(2.4_f32, Color32::WHITE)
+                                            Color32::WHITE
                                         } else {
-                                            Stroke::new(
-                                                1.2_f32,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 55),
-                                            )
+                                            Color32::from_rgba_unmultiplied(236, 242, 252, 235)
                                         },
                                     );
-                                    self.draw_resting_focus_overlay(ctx, p, center, radius, is_focused, t, accent);
-
-                                    // Golden star dot badge on top-right of pinned favorite icons
-                                    if self.config.favorites.contains(&app.package_name) {
-                                        let badge_c = center + Vec2::new(radius * 0.68, -radius * 0.68);
-                                        p.circle_filled(badge_c, 6.2, Color32::from_rgb(16, 20, 32));
-                                        p.circle_filled(badge_c, 4.4, Color32::from_rgb(250, 204, 21));
-                                    }
-
-                                    if self.config.show_labels {
-                                        let mut lbl = self.display_label(app);
-                                        if lbl.chars().count() > 11 {
-                                            lbl = format!("{}…", lbl.chars().take(10).collect::<String>());
-                                        }
-                                        p.text(
-                                            Pos2::new(slot_rect.center().x, center.y + radius + 12.0),
-                                            Align2::CENTER_CENTER,
-                                            lbl,
-                                            FontId::proportional(if is_focused { 11.5 } else { 10.5 }),
-                                            if is_focused {
-                                                Color32::WHITE
-                                            } else {
-                                                Color32::from_rgba_unmultiplied(220, 230, 245, 200)
-                                            },
-                                        );
-                                    }
-
-                                    if resp.clicked() {
-                                        self.focus = FocusTarget::App(idx);
-                                        to_launch = Some(app.package_name.clone());
-                                    } else if resp.secondary_clicked() {
-                                        self.focus = FocusTarget::App(idx);
-                                        to_context = Some(app.package_name.clone());
-                                    }
                                 }
-                            });
-                    });
+
+                                if resp.clicked() {
+                                    self.focus = FocusTarget::App(idx);
+                                    to_launch = Some(app.package_name.clone());
+                                } else if resp.secondary_clicked() {
+                                    self.focus = FocusTarget::App(idx);
+                                    to_context = Some(app.package_name.clone());
+                                }
+                            }
+                        });
+                }
             });
 
         if let Some(pkg) = to_launch {
@@ -11821,8 +10425,13 @@ impl AstryxTvApp {
             .map(|w| format!("{}  ·  {}", self.fmt_temp(w.temp_c), w.condition))
             .unwrap_or_default();
 
+        // Subtle OLED burn-in protection: orbital minute-based pixel shift
+        let now = Local::now();
+        let mins = (now.hour() * 60 + now.minute()) as f32;
+        let oled_shift = Vec2::new((mins * 0.41).sin() * 44.0, (mins * 0.27).cos() * 26.0);
+
         egui::Area::new(egui::Id::new("ambient_screensaver"))
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .anchor(Align2::CENTER_CENTER, oled_shift)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| match self.config.screensaver_style {
                 ScreensaverStyle::Classic => {
@@ -12004,8 +10613,23 @@ impl AstryxTvApp {
 
 impl eframe::App for AstryxTvApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let trim_level = bridge::take_trim_memory_level();
+        if trim_level > 0 {
+            self.trim_memory_caches(trim_level);
+        }
         if bridge::is_paused() {
+            if !self.was_paused {
+                self.was_paused = true;
+                // Proactively drop GPU wallpaper & trim off-screen icon textures when backgrounded
+                self.trim_memory_caches(20);
+            }
             return;
+        }
+        if self.was_paused {
+            self.was_paused = false;
+            if self.wallpaper_tex.is_none() && !self.active_scene().is_procedural_shader() {
+                self.ensure_wallpaper(ctx.clone());
+            }
         }
         let frame_start = Instant::now();
         if self.last_frame_was_paced_anim {
@@ -12135,9 +10759,9 @@ impl eframe::App for AstryxTvApp {
                 let icon_d = self.config.icon_size.px();
                 let tile_w = icon_d + 30.0;
                 let tile_h = if self.config.show_labels {
-                    icon_d + 36.0
+                    icon_d + 44.0
                 } else {
-                    icon_d + 16.0
+                    icon_d + 24.0
                 };
                 let avail_w = ui.available_width().max(tile_w);
                 let cols = ((avail_w / (tile_w + 10.0)).floor() as usize).clamp(3, 10);
@@ -12158,13 +10782,8 @@ impl eframe::App for AstryxTvApp {
                 let content_h = fav_h + app_rows * row_step;
                 let screen_h = ctx.screen_rect().height();
                 let scroll_top = ui.cursor().top();
-                let top_pad = if self.a2ui.surfaces.is_empty() {
-                    let centered_top = screen_h * 0.52 - content_h * 0.5;
-                    let min_hero_top = screen_h * 0.40;
-                    (centered_top.max(min_hero_top) - scroll_top).max(0.0)
-                } else {
-                    0.0
-                };
+                let centered_top = screen_h * 0.50 - content_h * 0.5;
+                let top_pad = (centered_top - scroll_top).max(0.0);
 
                 let mut to_launch: Option<String> = None;
                 let mut to_context: Option<String> = None;
@@ -12172,9 +10791,6 @@ impl eframe::App for AstryxTvApp {
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        // A2UI Live Agent Surfaces (when injected)
-                        self.draw_a2ui_surfaces(ui);
-
                         if top_pad > 0.0 {
                             ui.add_space(top_pad);
                         }
@@ -12425,13 +11041,8 @@ impl eframe::App for AstryxTvApp {
             self.open_modal(ActiveModal::CastHub);
         }
 
-        // Pressing the TV remote HOME button dismisses any active modal/orb and returns cleanly to Home
+        // Pressing the TV remote HOME button dismisses any active modal and returns cleanly to Home
         if bridge::take_home_pressed() {
-            if self.gemini_listening {
-                let _ = bridge::stop_voice_recording();
-                self.gemini_listening = false;
-            }
-            bridge::stop_speaking();
             self.modal_stack.clear();
             self.modal = ActiveModal::None;
             self.modal_close_focused = false;
@@ -12606,8 +11217,6 @@ impl eframe::App for AstryxTvApp {
             || self.focus_changed_at.elapsed() < Duration::from_millis(420)
             || (self.modal != ActiveModal::None
                 && self.modal_opened_at.elapsed() < Duration::from_millis(450))
-            || self.gemini_listening
-            || self.gemini_busy
             || toast_fading;
         self.apply_frame_pacing(
             ctx,

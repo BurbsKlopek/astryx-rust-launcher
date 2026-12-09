@@ -344,10 +344,6 @@ fn default_startup_delay() -> u8 {
     2
 }
 
-fn default_gemini_model() -> String {
-    "gemini-4-hydrogen".to_string()
-}
-
 fn default_airplay_name() -> String {
     "Astryx TV".to_string()
 }
@@ -441,12 +437,6 @@ pub struct LauncherConfig {
     #[serde(default)]
     pub custom_labels: HashMap<String, String>,
     #[serde(default = "default_true")]
-    pub gemini_enabled: bool,
-    #[serde(default)]
-    pub gemini_api_key: String,
-    #[serde(default = "default_gemini_model")]
-    pub gemini_model: String,
-    #[serde(default = "default_true")]
     pub cast_enabled: bool,
     #[serde(default = "default_true")]
     pub airplay_enabled: bool,
@@ -510,9 +500,6 @@ impl Default for LauncherConfig {
             recents: Vec::new(),
             custom_order: Vec::new(),
             custom_labels: HashMap::new(),
-            gemini_enabled: true,
-            gemini_api_key: String::new(),
-            gemini_model: default_gemini_model(),
             cast_enabled: true,
             airplay_enabled: true,
             airplay_video_enabled: false,
@@ -532,12 +519,11 @@ pub const ACCENT_PRESETS: [(&str, [u8; 3], [u8; 3]); 6] = [
 
 impl LauncherConfig {
     pub fn sanitized_for_export(&self) -> Self {
-        let mut out = self.clone();
-        out.gemini_api_key.clear();
-        out
+        self.clone()
     }
 
     pub fn sanitize(&mut self, cache_dir: &str, installed_apps: &[crate::bridge::TvAppInfo]) {
+        self.accent_idx %= ACCENT_PRESETS.len();
         self.bg_blur = self.bg_blur.min(5);
         self.menu_opacity = if self.menu_opacity.is_finite() {
             self.menu_opacity.clamp(0.35, 0.96)
@@ -575,21 +561,22 @@ impl LauncherConfig {
         } else {
             clean_ap.trim().to_string()
         };
-        let gm = self.gemini_model.trim();
-        self.gemini_model = crate::gemini::GEMINI_MODELS
-            .iter()
-            .copied()
-            .find(|&m| m == gm)
-            .unwrap_or(crate::gemini::DEFAULT_GEMINI_MODEL)
-            .to_string();
 
         if !self.custom_wallpaper_path.is_empty()
-            && !crate::weather::is_confined_regular_file(&self.custom_wallpaper_path, cache_dir)
+            && (cache_dir.is_empty()
+                || !crate::weather::is_confined_regular_file(
+                    &self.custom_wallpaper_path,
+                    cache_dir,
+                ))
         {
             self.custom_wallpaper_path.clear();
             if self.weather_scene == WeatherScene::CustomLocal {
                 self.weather_scene = WeatherScene::Auto;
             }
+        } else if self.custom_wallpaper_path.is_empty()
+            && self.weather_scene == WeatherScene::CustomLocal
+        {
+            self.weather_scene = WeatherScene::Auto;
         }
 
         if !installed_apps.is_empty()

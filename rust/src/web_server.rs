@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -16,7 +16,6 @@ const MAX_CONNS_PER_IP: usize = 4;
 const MAX_WEB_HEADERS: usize = 64;
 const MAX_WEB_LINE_BYTES: usize = 8192;
 const MAX_WEB_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_QUEUED_VOICE_BYTES: usize = 16 * 1024 * 1024;
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n";
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -83,13 +82,10 @@ pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
 
 pub(crate) fn is_lan_peer_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     match normalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            (allow_loopback && v4.is_loopback()) || v4.is_private() || v4.is_link_local()
-        }
+        IpAddr::V4(v4) => (allow_loopback && v4.is_loopback()) || v4.is_private(),
         IpAddr::V6(v6) => {
             (allow_loopback && v6.is_loopback())
                 || ((v6.segments()[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80) // Link-local fe80::/10
         }
     }
 }
@@ -99,6 +95,42 @@ pub(crate) fn sanitize_log_str(s: &str, max_len: usize) -> String {
         .filter(|c| !c.is_control())
         .take(max_len)
         .collect()
+}
+
+pub(crate) fn write_atomic_cache_file(cache_dir: &str, file_name: &str, bytes: &[u8]) -> Option<PathBuf> {
+    let dir = Path::new(cache_dir);
+    let _ = fs::create_dir_all(dir);
+    let final_path = dir.join(file_name);
+    let tmp_path = dir.join(format!("{file_name}.tmp"));
+    if fs::write(&tmp_path, bytes).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    Some(final_path)
+}
+
+pub(crate) fn cleanup_prefixed_files(cache_dir: &str, prefix: &str, keep_name: Option<&str>) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with(prefix) && keep_name != Some(name_str.as_ref()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+pub(crate) fn now_millis_stamp() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 pub(crate) fn read_line_limited<R: BufRead>(
@@ -156,13 +188,28 @@ pub(crate) fn read_body_chunked<R: Read>(
 fn is_forbidden_ip(ip: IpAddr) -> bool {
     match normalize_ip(ip) {
         IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast()
+            let [b0, b1, b2, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || b0 == 0
+                || (b0 == 100 && (64..=127).contains(&b1))
+                || (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2))
+                || (b0 == 198 && (b1 == 18 || b1 == 19 || (b1 == 51 && b2 == 100)))
+                || (b0 == 203 && b1 == 0 && b2 == 113)
+                || b0 >= 224
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+                || ((s[0] & 0xfe00) == 0xfc00) // ULA fc00::/7
+                || ((s[0] & 0xffc0) == 0xfe80) // Link-local fe80::/10
+                || ((s[0] & 0xffc0) == 0xfec0) // Site-local fec0::/10
+                || (s[0] == 0x0064 && s[1] == 0xff9b) // NAT64 64:ff9b::/96
         }
     }
 }
@@ -196,13 +243,11 @@ pub(crate) fn is_safe_http_url(url: &str) -> bool {
     {
         return false;
     }
-    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
-        (80u16, r)
-    } else if let Some(r) = trimmed.strip_prefix("https://") {
-        (443u16, r)
-    } else {
+    // Enforce HTTPS-only for remote cast media URLs (matches network_security_config.xml)
+    let Some(rest) = trimmed.strip_prefix("https://") else {
         return false;
     };
+    let default_port = 443u16;
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     if authority.is_empty() || authority.contains('@') {
@@ -230,6 +275,7 @@ pub(crate) fn is_safe_http_url(url: &str) -> bool {
     if lower.is_empty()
         || lower == "localhost"
         || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
         || lower == "0.0.0.0"
         || is_non_canonical_numeric_host(&lower)
     {
@@ -292,10 +338,10 @@ pub(crate) fn is_allowed_host(host: &str, local_ip: &str, expected_port: u16, al
     } else {
         (clean, None)
     };
-    if let Some(p_str) = port_opt {
-        if p_str.parse::<u16>().ok() != Some(expected_port) {
-            return false;
-        }
+    // Require explicit matching port for non-80/443 companion & AirPlay HTTP endpoints
+    match port_opt {
+        Some(p_str) if p_str.parse::<u16>().ok() == Some(expected_port) => {}
+        _ => return false,
     }
     let lower = hostname.to_ascii_lowercase();
     if allow_loopback && (lower == "localhost" || lower == "127.0.0.1" || lower == "[::1]") {
@@ -376,14 +422,8 @@ pub enum WebCmd {
     SetScene(String),
     SetTheme(String),
     CustomWallpaperUploaded(String),
-    PushA2ui(String),
     ImportConfigJson(String),
     TriggerSleep,
-    SetGeminiKey(String),
-    SetGeminiModel(String),
-    AskGemini(String),
-    AskGeminiVoice(Vec<u8>, String),
-    GeminiA2ui(String),
     SetScreensaverStyle(String),
     CastVideoUrl(String, String),
     CastPhotoUploaded(String),
@@ -397,7 +437,6 @@ pub struct WebCompanionController {
     stop_flag: Arc<AtomicBool>,
     token: Arc<Mutex<String>>,
     bound_peer_ip: Arc<Mutex<Option<IpAddr>>>,
-    queued_voice_bytes: Arc<AtomicUsize>,
     local_ip: Arc<Mutex<String>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -414,7 +453,6 @@ impl WebCompanionController {
             stop_flag: Arc::new(AtomicBool::new(false)),
             token: Arc::new(Mutex::new(String::new())),
             bound_peer_ip: Arc::new(Mutex::new(None)),
-            queued_voice_bytes: Arc::new(AtomicUsize::new(0)),
             local_ip: Arc::new(Mutex::new(String::new())),
             handle: None,
         }
@@ -437,14 +475,6 @@ impl WebCompanionController {
             *b = None;
         }
         fresh
-    }
-
-    pub fn release_voice_bytes(&self, n: usize) {
-        let _ = self
-            .queued_voice_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(n))
-            });
     }
 
     pub fn set_local_ip(&self, ip: &str) {
@@ -474,8 +504,6 @@ impl WebCompanionController {
         if let Ok(mut b) = bound_ref.lock() {
             *b = None;
         }
-        let voice_q_ref = Arc::clone(&self.queued_voice_bytes);
-        voice_q_ref.store(0, Ordering::Release);
         let ip_ref = Arc::clone(&self.local_ip);
 
         let jh = std::thread::spawn(move || {
@@ -498,7 +526,8 @@ impl WebCompanionController {
                 match listener.accept() {
                     Ok((stream, addr)) => {
                         let peer_ip = normalize_ip(addr.ip());
-                        if !is_lan_peer_ip(peer_ip, true) {
+                        // Reject loopback so untrusted local TV apps cannot probe companion routes
+                        if !is_lan_peer_ip(peer_ip, false) {
                             drop(stream);
                             continue;
                         }
@@ -514,13 +543,12 @@ impl WebCompanionController {
                         let snap_c = config_snapshot.clone();
                         let tok_c = Arc::clone(&tok_ref);
                         let bound_c = Arc::clone(&bound_ref);
-                        let voice_c = Arc::clone(&voice_q_ref);
                         let ip_c = Arc::clone(&ip_ref);
                         std::thread::spawn(move || {
                             let _guard = guard;
                             handle_client(
                                 stream, peer_ip, &tx_c, &ctx_c, &dir_c, &snap_c, &tok_c, &bound_c,
-                                &voice_c, &ip_c,
+                                &ip_c,
                             );
                         });
                     }
@@ -547,7 +575,6 @@ impl WebCompanionController {
         if let Ok(mut b) = self.bound_peer_ip.lock() {
             *b = None;
         }
-        self.queued_voice_bytes.store(0, Ordering::Release);
     }
 }
 
@@ -588,7 +615,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <div class="card" id="paircard">
     <h2>🔒 Pairing Token</h2>
     <div class="row">
-      <input id="pairtok" placeholder="Scan QR on TV or paste pairing token..."/>
+      <input id="pairtok" type="password" autocomplete="off" placeholder="Scan QR on TV or paste pairing token..."/>
       <button class="sec" onclick="saveTok()">Pair</button>
     </div>
   </div>
@@ -605,7 +632,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
   <div class="card" id="cast">
     <h2>📡 Cast &amp; AirPlay to TV</h2>
     <div class="row">
-      <input id="casturl" placeholder="Video / HLS stream URL (https://...mp4 or .m3u8)"/>
+      <input id="casturl" placeholder="Direct HTTPS video URL (https://...mp4)"/>
     </div>
     <div class="row">
       <input id="casttitle" placeholder="Optional title"/>
@@ -623,31 +650,6 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <input id="apname" placeholder="AirPlay TV Name (e.g. Astryx TV)"/>
       <button class="sec" onclick="post('/api/airplay-name',document.getElementById('apname').value)">Set AirPlay Name</button>
       <button class="sec" onclick="post('/api/airplay-toggle','')">Toggle AirPlay ON/OFF</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>✨ Gemini AI (TV Assistant &amp; A2UI)</h2>
-    <div class="row">
-      <input id="gkey" type="password" placeholder="Paste Gemini API key (AIza...)"/>
-      <button class="sec" onclick="post('/api/gemini-key',document.getElementById('gkey').value)">Save Key</button>
-    </div>
-    <div class="row">
-      <select id="gmodel" onchange="post('/api/gemini-model',this.value)">
-        <option value="gemini-4-hydrogen">gemini-4-hydrogen (Fast Balanced)</option>
-        <option value="gemini-4-neon">gemini-4-neon (Frontier)</option>
-        <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite (Ultra Fast)</option>
-      </select>
-    </div>
-    <div class="row">
-      <button id="micbtn" onclick="toggleMic()">🎤 Tap to Speak (Voice Chat)</button>
-    </div>
-    <div class="row">
-      <input id="gprompt" placeholder="Or type a question / TV dashboard shelf..."/>
-    </div>
-    <div class="row">
-      <button class="sec" onclick="post('/api/gemini-ask',document.getElementById('gprompt').value)">✨ Ask Text</button>
-      <button class="sec" onclick="post('/api/gemini-a2ui',document.getElementById('gprompt').value)">🧩 Build A2UI Shelf</button>
     </div>
   </div>
 
@@ -715,11 +717,19 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <script>
 (function initTok(){
   try{
-    const qp=new URLSearchParams(window.location.search);
-    const t=qp.get('token');
+    let t='';
+    const hash=window.location.hash.replace(/^#/,'');
+    if(hash){
+      const hp=new URLSearchParams(hash);
+      t=hp.get('token')||'';
+    }
+    if(!t){
+      const qp=new URLSearchParams(window.location.search);
+      t=qp.get('token')||'';
+    }
     if(t){
       sessionStorage.setItem('astryx_token',t.trim());
-      history.replaceState(null,'',window.location.pathname+window.location.hash);
+      history.replaceState(null,'',window.location.pathname);
     }
     const stored=sessionStorage.getItem('astryx_token')||'';
     if(stored){
@@ -739,18 +749,19 @@ function saveTok(){
 function toast(t){const m=document.getElementById('msg');m.textContent=t;m.style.display='block';setTimeout(()=>m.style.display='none',2400);}
 async function post(url,body){
   const r=await fetch(url,{method:'POST',headers:{'X-Astryx-Token':getTok()},body});
-  if(r.status===401)document.getElementById('paircard').style.display='flex';
+  if(r.status===401||r.status===403)document.getElementById('paircard').style.display='flex';
   toast(await r.text());
 }
 async function downloadCfg(){
   const r=await fetch('/api/config',{headers:{'X-Astryx-Token':getTok()}});
-  if(!r.ok){if(r.status===401)document.getElementById('paircard').style.display='flex';toast(await r.text());return;}
+  if(!r.ok){if(r.status===401||r.status===403)document.getElementById('paircard').style.display='flex';toast(await r.text());return;}
   const blob=await r.blob();
+  const objUrl=URL.createObjectURL(blob);
   const a=document.createElement('a');
-  a.href=URL.createObjectURL(blob);
+  a.href=objUrl;
   a.download='astryx_backup.json';
   a.click();
-  URL.revokeObjectURL(a.href);
+  setTimeout(()=>URL.revokeObjectURL(objUrl),5000);
 }
 async function uploadWp(){
   const f=document.getElementById('wp').files[0];
@@ -758,6 +769,7 @@ async function uploadWp(){
   toast('Uploading wallpaper...');
   const buf=await f.arrayBuffer();
   const r=await fetch('/api/wallpaper',{method:'POST',headers:{'X-Astryx-Token':getTok()},body:buf});
+  if(r.status===401||r.status===403)document.getElementById('paircard').style.display='flex';
   toast(await r.text());
 }
 async function restoreCfg(){
@@ -777,36 +789,8 @@ async function castPhoto(){
   toast('Casting photo to TV...');
   const buf=await f.arrayBuffer();
   const r=await fetch('/api/cast-photo',{method:'POST',headers:{'X-Astryx-Token':getTok()},body:buf});
+  if(r.status===401||r.status===403)document.getElementById('paircard').style.display='flex';
   toast(await r.text());
-}
-let mediaRec=null,micChunks=[];
-async function toggleMic(){
-  const btn=document.getElementById('micbtn');
-  if(mediaRec&&mediaRec.state==='recording'){
-    mediaRec.stop();
-    return;
-  }
-  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
-    toast('Use HTTPS or TV mic for voice capture');return;
-  }
-  try{
-    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
-    micChunks=[];
-    mediaRec=new MediaRecorder(stream);
-    mediaRec.ondataavailable=e=>{if(e.data.size>0)micChunks.push(e.data);};
-    mediaRec.onstop=async()=>{
-      stream.getTracks().forEach(t=>t.stop());
-      btn.textContent='🎤 Tap to Speak (Voice Chat)';
-      const mime=(mediaRec.mimeType||'audio/webm').split(';')[0];
-      const blob=new Blob(micChunks,{type:mime});
-      toast('Sending voice to Gemini on TV...');
-      const r=await fetch('/api/gemini-voice',{method:'POST',headers:{'Content-Type':mime,'X-Astryx-Token':getTok()},body:await blob.arrayBuffer()});
-      toast(await r.text());
-    };
-    mediaRec.start();
-    btn.textContent='⏹ Tap to Send Voice...';
-    toast('Listening...');
-  }catch(err){toast('Mic error: '+err.message);}
 }
 </script>
 </body>
@@ -818,20 +802,12 @@ fn route_body_cap(method: &str, path: &str) -> (usize, Duration) {
         ("POST", "/api/wallpaper") | ("POST", "/api/cast-photo") => {
             (MAX_WEB_BODY_BYTES, Duration::from_secs(30))
         }
-        ("POST", "/api/gemini-voice") => (8 * 1024 * 1024, Duration::from_secs(30)),
-        ("POST", "/api/import-config") | ("POST", "/api/a2ui") => {
-            (256 * 1024, Duration::from_secs(15))
-        }
-        ("POST", "/api/gemini-ask") | ("POST", "/api/gemini-a2ui") => {
-            (16 * 1024, Duration::from_secs(15))
-        }
+        ("POST", "/api/import-config") => (256 * 1024, Duration::from_secs(15)),
         ("POST", "/api/cast-video") => (4096, Duration::from_secs(15)),
-        ("POST", "/api/gemini-key") => (512, Duration::from_secs(15)),
         ("POST", "/api/city")
         | ("POST", "/api/theme")
         | ("POST", "/api/scene")
         | ("POST", "/api/screensaver-style")
-        | ("POST", "/api/gemini-model")
         | ("POST", "/api/airplay-name") => (256, Duration::from_secs(15)),
         _ => (1024, Duration::from_secs(15)),
     }
@@ -869,6 +845,7 @@ fn send_web_cmd(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_client(
     mut stream: TcpStream,
     peer_ip: IpAddr,
@@ -878,7 +855,6 @@ fn handle_client(
     config_snapshot: &Arc<Mutex<String>>,
     token_ref: &Arc<Mutex<String>>,
     bound_peer_ip: &Arc<Mutex<Option<IpAddr>>>,
-    queued_voice_bytes: &Arc<AtomicUsize>,
     local_ip_ref: &Arc<Mutex<String>>,
 ) {
     let _ = stream.set_nonblocking(false);
@@ -903,7 +879,10 @@ fn handle_client(
     let mut content_len_seen = false;
     let mut content_len: usize = 0;
     let mut invalid_framing = false;
-    let mut content_type = String::from("application/octet-stream");
+    let mut host_seen = false;
+    let mut origin_seen = false;
+    let mut fetch_site_seen = false;
+    let mut token_seen = false;
     let mut host_hdr = String::new();
     let mut origin_hdr = String::new();
     let mut fetch_site_hdr = String::new();
@@ -935,15 +914,29 @@ fn handle_client(
                     Ok(n) => content_len = n,
                     Err(_) => invalid_framing = true,
                 }
-            } else if k.eq_ignore_ascii_case("Content-Type") {
-                content_type = v.trim().split(';').next().unwrap_or("audio/webm").trim().to_string();
             } else if k.eq_ignore_ascii_case("Host") {
+                if host_seen {
+                    invalid_framing = true;
+                }
+                host_seen = true;
                 host_hdr = v.trim().to_string();
             } else if k.eq_ignore_ascii_case("Origin") {
+                if origin_seen {
+                    invalid_framing = true;
+                }
+                origin_seen = true;
                 origin_hdr = v.trim().to_string();
             } else if k.eq_ignore_ascii_case("Sec-Fetch-Site") {
+                if fetch_site_seen {
+                    invalid_framing = true;
+                }
+                fetch_site_seen = true;
                 fetch_site_hdr = v.trim().to_string();
             } else if k.eq_ignore_ascii_case("X-Astryx-Token") {
+                if token_seen {
+                    invalid_framing = true;
+                }
+                token_seen = true;
                 token_hdr = v.trim().to_string();
             }
         }
@@ -955,7 +948,7 @@ fn handle_client(
     }
 
     let expected_ip = local_ip_ref.lock().map(|g| g.clone()).unwrap_or_default();
-    if !is_allowed_host(&host_hdr, &expected_ip, WEB_COMPANION_PORT, true) {
+    if !is_allowed_host(&host_hdr, &expected_ip, WEB_COMPANION_PORT, false) {
         respond(&mut stream, "403 Forbidden", "text/plain", b"Untrusted Host header");
         return;
     }
@@ -1090,90 +1083,17 @@ fn handle_client(
             } else if let Err(msg) = crate::weather::validate_image_header(&body) {
                 respond(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes());
             } else {
-                let mut p = PathBuf::from(cache_dir);
-                let _ = fs::create_dir_all(&p);
-                p.push("custom_wallpaper.img");
-                match fs::write(&p, &body) {
-                    Ok(_) => {
+                let fname = format!("custom_wallpaper_{}.img", now_millis_stamp());
+                match write_atomic_cache_file(cache_dir, &fname, &body) {
+                    Some(p) => {
+                        cleanup_prefixed_files(cache_dir, "custom_wallpaper", Some(&fname));
                         let path_s = p.to_string_lossy().to_string();
                         if send_web_cmd(&mut stream, tx, ctx, WebCmd::CustomWallpaperUploaded(path_s)) {
                             respond(&mut stream, "200 OK", "text/plain", b"Applying 4K custom wallpaper...");
                         }
                     }
-                    Err(_) => respond(&mut stream, "500 Internal Server Error", "text/plain", b"Write failed"),
+                    None => respond(&mut stream, "500 Internal Server Error", "text/plain", b"Write failed"),
                 }
-            }
-        }
-        ("POST", "/api/a2ui") => {
-            let payload = String::from_utf8_lossy(&body).to_string();
-            if send_web_cmd(&mut stream, tx, ctx, WebCmd::PushA2ui(payload)) {
-                respond(&mut stream, "200 OK", "text/plain", b"Pushed A2UI surface to TV");
-            }
-        }
-        ("POST", "/api/gemini-key") => {
-            let key = String::from_utf8_lossy(&body).trim().to_string();
-            if send_web_cmd(&mut stream, tx, ctx, WebCmd::SetGeminiKey(key)) {
-                respond(&mut stream, "200 OK", "text/plain", b"Saved Gemini API key on TV");
-            }
-        }
-        ("POST", "/api/gemini-model") => {
-            let m = sanitize_log_str(&String::from_utf8_lossy(&body), 64).trim().to_string();
-            if !crate::gemini::GEMINI_MODELS.contains(&m.as_str()) {
-                respond(&mut stream, "400 Bad Request", "text/plain", b"Unsupported Gemini model");
-            } else if send_web_cmd(&mut stream, tx, ctx, WebCmd::SetGeminiModel(m.clone())) {
-                respond(&mut stream, "200 OK", "text/plain", format!("Gemini model -> {m}").as_bytes());
-            }
-        }
-        ("POST", "/api/gemini-ask") => {
-            let prompt = String::from_utf8_lossy(&body).trim().to_string();
-            if prompt.is_empty() {
-                respond(&mut stream, "400 Bad Request", "text/plain", b"Enter a prompt first");
-            } else if send_web_cmd(&mut stream, tx, ctx, WebCmd::AskGemini(prompt)) {
-                respond(&mut stream, "200 OK", "text/plain", b"Asking Gemini on TV...");
-            }
-        }
-        ("POST", "/api/gemini-voice") => {
-            if body.len() < 800 {
-                respond(&mut stream, "400 Bad Request", "text/plain", b"Voice clip too short");
-            } else {
-                let body_len = body.len();
-                let reserved = queued_voice_bytes
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        cur.checked_add(body_len)
-                            .filter(|&next| next <= MAX_QUEUED_VOICE_BYTES)
-                    })
-                    .is_ok();
-                if !reserved {
-                    respond(
-                        &mut stream,
-                        "503 Service Unavailable",
-                        "text/plain",
-                        b"Voice queue busy, try again",
-                    );
-                } else {
-                    let mime = if content_type.starts_with("audio/") {
-                        content_type
-                    } else {
-                        "audio/webm".to_string()
-                    };
-                    if send_web_cmd(&mut stream, tx, ctx, WebCmd::AskGeminiVoice(body, mime)) {
-                        respond(&mut stream, "200 OK", "text/plain", b"Gemini Voice processing on TV...");
-                    } else {
-                        let _ = queued_voice_bytes.try_update(
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                            |cur| Some(cur.saturating_sub(body_len)),
-                        );
-                    }
-                }
-            }
-        }
-        ("POST", "/api/gemini-a2ui") => {
-            let prompt = String::from_utf8_lossy(&body).trim().to_string();
-            if prompt.is_empty() {
-                respond(&mut stream, "400 Bad Request", "text/plain", b"Enter a prompt first");
-            } else if send_web_cmd(&mut stream, tx, ctx, WebCmd::GeminiA2ui(prompt)) {
-                respond(&mut stream, "200 OK", "text/plain", b"Generating A2UI surface with Gemini...");
             }
         }
         ("POST", "/api/import-config") => {
@@ -1207,7 +1127,7 @@ fn handle_client(
                         &mut stream,
                         "400 Bad Request",
                         "text/plain",
-                        b"Invalid or disallowed http(s) URL",
+                        b"Invalid or disallowed HTTPS URL",
                     );
                 } else {
                     let lbl = if title.is_empty() {
@@ -1238,21 +1158,21 @@ fn handle_client(
             } else if let Err(msg) = crate::weather::validate_image_header(&body) {
                 respond(&mut stream, "400 Bad Request", "text/plain", msg.as_bytes());
             } else {
-                let mut p = PathBuf::from(cache_dir);
-                let _ = fs::create_dir_all(&p);
-                p.push("web_cast_photo.img");
-                match fs::write(&p, &body) {
-                    Ok(_) => {
+                let fname = format!("web_cast_photo_{}.img", now_millis_stamp());
+                match write_atomic_cache_file(cache_dir, &fname, &body) {
+                    Some(p) => {
+                        cleanup_prefixed_files(cache_dir, "web_cast_photo", Some(&fname));
                         let path_s = p.to_string_lossy().to_string();
                         if bridge::cast_show_photo(&path_s, "Astryx Cast") {
                             let _ = tx.try_send(WebCmd::CastPhotoUploaded(path_s));
                             ctx.request_repaint();
                             respond(&mut stream, "200 OK", "text/plain", b"Displaying photo on TV!");
                         } else {
+                            let _ = fs::remove_file(&p);
                             respond(&mut stream, "500 Internal Server Error", "text/plain", b"Failed to display cast photo");
                         }
                     }
-                    Err(_) => respond(&mut stream, "500 Internal Server Error", "text/plain", b"Write failed"),
+                    None => respond(&mut stream, "500 Internal Server Error", "text/plain", b"Write failed"),
                 }
             }
         }
@@ -1293,7 +1213,9 @@ fn handle_client(
                 );
             } else {
                 bridge::cast_stop();
-                bridge::airplay_audio_stop();
+                crate::airplay::stop_active_audio_session();
+                cleanup_prefixed_files(cache_dir, "web_cast_photo", None);
+                cleanup_prefixed_files(cache_dir, "airplay_photo", None);
                 let _ = tx.try_send(WebCmd::CastStop);
                 ctx.request_repaint();
                 respond(&mut stream, "200 OK", "text/plain", b"Stopped TV Cast");

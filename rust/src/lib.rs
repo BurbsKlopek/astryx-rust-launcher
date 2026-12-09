@@ -1,8 +1,6 @@
-mod a2ui;
 mod airplay;
 mod app;
 mod bridge;
-mod gemini;
 mod shader_wallpapers;
 mod theme;
 mod updater;

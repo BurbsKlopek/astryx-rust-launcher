@@ -1580,24 +1580,25 @@ fn draw_night_sky(p: &egui::Painter, rect: Rect, params: &WeatherFxParams, scale
         let segs = 40usize;
         let tilt = 0.28_f32;
         let rot_y = if params.motion { t * 0.055 } else { 0.4 };
-        let mut front_pts = Vec::with_capacity(segs / 2 + 2);
-        let mut back_pts = Vec::with_capacity(segs / 2 + 2);
+        let back_stroke = Stroke::new(1.1_f32, rgba(125, 211, 252, 42, scale));
+        let front_stroke = Stroke::new(1.5_f32, rgba(165, 232, 255, 86, scale));
+        let mut ring_pts = Vec::with_capacity(segs + 1);
         for i in 0..=segs {
             let a = (i as f32 / segs as f32) * TAU;
             let ring_p = Vec3::new(a.cos() * 1.04, 0.0, a.sin() * 1.04)
                 .rotate_euler(0.42, rot_y, tilt);
             let sc = Pos2::new(gc.x + ring_p.x * globe_r * 1.18, gc.y - ring_p.y * globe_r * 1.18);
-            if ring_p.z >= 0.0 {
-                front_pts.push(sc);
-            } else {
-                back_pts.push(sc);
+            ring_pts.push((sc, ring_p.z >= 0.0));
+        }
+        for pair in ring_pts.windows(2) {
+            if !pair[0].1 && !pair[1].1 {
+                p.line_segment([pair[0].0, pair[1].0], back_stroke);
             }
         }
-        if back_pts.len() >= 2 {
-            p.add(egui::Shape::line(back_pts, Stroke::new(1.1_f32, rgba(125, 211, 252, 42, scale))));
-        }
-        if front_pts.len() >= 2 {
-            p.add(egui::Shape::line(front_pts, Stroke::new(1.5_f32, rgba(165, 232, 255, 86, scale))));
+        for pair in ring_pts.windows(2) {
+            if pair[0].1 || pair[1].1 {
+                p.line_segment([pair[0].0, pair[1].0], front_stroke);
+            }
         }
     }
 

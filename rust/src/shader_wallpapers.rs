@@ -224,6 +224,9 @@ impl ShaderWallpaperRenderer {
                     }
                     Err(err) => {
                         log::error!("shader_wallpapers: create_framebuffer failed: {err}");
+                        if let Some(b) = self.blit_prog.take() {
+                            gl.delete_program(b.program);
+                        }
                         self.fbo_failed = true;
                         return false;
                     }
@@ -240,6 +243,9 @@ impl ShaderWallpaperRenderer {
                         log::error!("shader_wallpapers: create_texture failed: {err}");
                         if let Some(f) = self.fbo.take() {
                             gl.delete_framebuffer(f);
+                        }
+                        if let Some(b) = self.blit_prog.take() {
+                            gl.delete_program(b.program);
                         }
                         self.fbo_failed = true;
                         return false;
@@ -285,6 +291,9 @@ impl ShaderWallpaperRenderer {
                 if let Some(t) = self.fbo_tex.take() {
                     gl.delete_texture(t);
                 }
+                if let Some(b) = self.blit_prog.take() {
+                    gl.delete_program(b.program);
+                }
                 self.fbo_size = (0, 0);
                 self.fbo_failed = true;
                 return false;
@@ -301,7 +310,7 @@ impl ShaderWallpaperRenderer {
             "attribute vec2 a_pos;\n"
         };
         let frag_precision = if shader_version.is_embedded() {
-            "precision mediump float;\n#define HIGHP highp\n"
+            "precision mediump float;\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#define HIGHP highp\n#else\n#define HIGHP mediump\n#endif\n"
         } else {
             "#define HIGHP\n"
         };
@@ -455,6 +464,11 @@ impl ShaderWallpaperRenderer {
         };
 
         if !self.programs.contains_key(&sid) {
+            unsafe {
+                for (_, old) in self.programs.drain() {
+                    gl.delete_program(old.program);
+                }
+            }
             match Self::compile_scene_program(gl, shader_version, sid) {
                 Ok(entry) => {
                     self.programs.insert(sid, entry);
@@ -708,7 +722,7 @@ fn fragment_body_for_scene(sid: u8) -> &'static str {
 }
 
 const FRAG_AURORA_BOREALIS: &str = r#"
-float aurora_curtain(vec2 p, float t, float seed, float base_y, float span_y) {
+float aurora_curtain(vec2 p, HIGHP float t, float seed, float base_y, float span_y) {
     float warp = sin(p.x * 1.45 + seed * 3.7 + t * 0.24) * 0.095
                + cos(p.x * 2.85 - t * 0.19 + seed * 5.1) * 0.055
                + sin(p.x * 0.72 + t * 0.11 - seed * 2.3) * 0.065;
@@ -726,7 +740,7 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = vec2((uv.x - 0.5) * aspect, uv.y);
-    float t = u_time;
+    HIGHP float t = u_time;
 
     vec3 col = mix(vec3(0.016, 0.038, 0.082), vec3(0.008, 0.016, 0.042), clamp(uv.y, 0.0, 1.0));
 
@@ -791,7 +805,7 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = (uv - 0.5) * vec2(aspect, 1.0) * 2.2;
-    float t = u_time;
+    HIGHP float t = u_time;
 
     vec2 w = p;
     for (int i = 0; i < 4; i++) {
@@ -822,7 +836,7 @@ void main() {
 "#;
 
 const FRAG_DEEP_SPACE: &str = r#"
-vec3 star_layer(vec2 p, float scale, float t, float seed, float allow_flare) {
+vec3 star_layer(vec2 p, float scale, HIGHP float t, float seed, float allow_flare) {
     vec2 gp = p * scale;
     vec2 cid = floor(gp);
     vec2 f = fract(gp) - 0.5;
@@ -852,7 +866,7 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
-    float t = u_time;
+    HIGHP float t = u_time;
 
     vec3 col = mix(vec3(0.008, 0.012, 0.030), vec3(0.004, 0.006, 0.016), length(p) * 0.9);
 
@@ -891,7 +905,7 @@ void main() {
 "#;
 
 const FRAG_OCEAN_CAUSTICS: &str = r#"
-float caustic_web(vec2 p, float t) {
+float caustic_web(vec2 p, HIGHP float t) {
     vec2 i = p;
     float c = 0.0;
     float inten = 0.055;
@@ -917,7 +931,7 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = vec2((uv.x - 0.5) * aspect, uv.y);
-    float t = u_time;
+    HIGHP float t = u_time;
 
     vec3 col = mix(vec3(0.008, 0.028, 0.068), vec3(0.018, 0.145, 0.255), pow(clamp(uv.y, 0.0001, 1.0), 1.35));
 
@@ -956,10 +970,10 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = (uv - vec2(0.5, 0.56)) * vec2(aspect, 1.0);
-    float t = u_time;
+    HIGHP float t = u_time;
 
     float r = length(p);
-    float ang = atan(p.y, p.x);
+    float ang = (r > 0.00001) ? atan(p.y, p.x) : 0.0;
 
     vec3 col = mix(vec3(0.010, 0.008, 0.020), vec3(0.004, 0.004, 0.010), clamp(r * 0.85, 0.0, 1.0));
     vec2 sp = p * 34.0;
@@ -1017,7 +1031,7 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = vec2((uv.x - 0.5) * aspect, uv.y);
-    float t = u_time;
+    HIGHP float t = u_time;
 
     float horizon = 0.42;
     vec3 sky = mix(vec3(0.18, 0.04, 0.28), vec3(0.02, 0.02, 0.09), smoothstep(horizon, 0.96, uv.y));
@@ -1091,7 +1105,7 @@ void main() {
 "#;
 
 const FRAG_BIOLUM_WAVE: &str = r#"
-vec3 silk_ribbon(vec2 p, float t, float idx, vec3 tint) {
+vec3 silk_ribbon(vec2 p, HIGHP float t, float idx, vec3 tint) {
     float spd = 0.28 + idx * 0.045;
     float y_base = -0.22 + idx * 0.11;
     float wave = sin(p.x * (1.85 + idx * 0.22) + t * spd + idx * 1.35) * (0.13 + 0.02 * idx)
@@ -1112,7 +1126,7 @@ void main() {
     HIGHP vec2 uv = (gl_FragCoord.xy - u_origin) / max(u_resolution, vec2(1.0));
     float aspect = u_resolution.x / max(u_resolution.y, 1.0);
     vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
-    float t = u_time;
+    HIGHP float t = u_time;
 
     vec3 top_bg = mix(vec3(0.014, 0.022, 0.056), u_accent1 * 0.18, 0.38);
     vec3 bot_bg = mix(vec3(0.008, 0.012, 0.030), u_accent2 * 0.14, 0.30);

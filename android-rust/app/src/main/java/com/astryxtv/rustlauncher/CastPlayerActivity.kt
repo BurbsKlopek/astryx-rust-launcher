@@ -10,7 +10,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaPlayer
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,14 +28,18 @@ import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
  * Pure Android Framework fullscreen media & photo receiver activity
- * used by built-in AirPlay (Video/HLS/Photo) and Astryx Web Cast.
+ * used by built-in AirPlay (Video/Photo) and Astryx Web Cast.
  */
 class CastPlayerActivity : Activity() {
 
@@ -54,38 +57,26 @@ class CastPlayerActivity : Activity() {
         @Volatile
         var activeInstance: WeakReference<CastPlayerActivity>? = null
 
-        @Volatile
-        private var stateActive = false
-        @Volatile
-        private var stateIsVideo = false
-        @Volatile
-        private var stateIsPlaying = false
-        @Volatile
-        private var stateDurationSec = 0.0
-        @Volatile
-        private var statePositionSec = 0.0
-        @Volatile
-        private var stateRate = 0f
-        @Volatile
-        private var stateTitle = ""
-        @Volatile
-        private var stateSource = ""
-        @Volatile
-        private var stateMediaUrl = ""
+        @Volatile private var stateActive = false
+        @Volatile private var stateIsVideo = false
+        @Volatile private var stateIsPlaying = false
+        @Volatile private var stateDurationSec = 0.0
+        @Volatile private var statePositionSec = 0.0
+        @Volatile private var stateRate = 0f
+        @Volatile private var stateTitle = ""
+        @Volatile private var stateSource = ""
 
-        fun toJson(): String {
-            synchronized(stateLock) {
-                return JSONObject().apply {
-                    put("active", stateActive)
-                    put("isVideo", stateIsVideo)
-                    put("isPlaying", stateIsPlaying)
-                    put("durationSec", stateDurationSec)
-                    put("positionSec", statePositionSec)
-                    put("rate", stateRate.toDouble())
-                    put("title", stateTitle)
-                    put("source", stateSource)
-                }.toString()
-            }
+        fun toJson(): String = synchronized(stateLock) {
+            JSONObject().apply {
+                put("active", stateActive)
+                put("isVideo", stateIsVideo)
+                put("isPlaying", stateIsPlaying)
+                put("durationSec", stateDurationSec)
+                put("positionSec", statePositionSec)
+                put("rate", stateRate.toDouble())
+                put("title", stateTitle)
+                put("source", stateSource)
+            }.toString()
         }
 
         private fun resetState() {
@@ -98,40 +89,110 @@ class CastPlayerActivity : Activity() {
                 stateRate = 0f
                 stateTitle = ""
                 stateSource = ""
-                stateMediaUrl = ""
             }
         }
 
         private fun sanitizeSeconds(raw: Double): Double =
             if (raw.isFinite()) raw.coerceAtLeast(0.0) else 0.0
 
+        private val mediaIoExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "AstryxCastWorker").apply { isDaemon = true }
+        }
+        private val inflightConn = AtomicReference<HttpURLConnection?>(null)
+
+        private fun cancelInflightProbe() {
+            val prev = inflightConn.getAndSet(null)
+            if (prev != null) {
+                runCatching { prev.disconnect() }
+            }
+        }
+
+        private fun normalizeIp(addr: InetAddress): InetAddress {
+            if (addr is Inet6Address) {
+                val raw = addr.address
+                val isV4Mapped = (0 until 10).all { raw[it].toInt() == 0 } &&
+                    raw[10] == 0xff.toByte() && raw[11] == 0xff.toByte()
+                if (isV4Mapped) {
+                    return InetAddress.getByAddress(raw.copyOfRange(12, 16))
+                }
+            }
+            return addr
+        }
+
         private fun isForbiddenIp(ip: InetAddress): Boolean {
-            return ip.isLoopbackAddress || ip.isAnyLocalAddress || ip.isLinkLocalAddress || ip.isMulticastAddress
+            val norm = normalizeIp(ip)
+            if (norm.isLoopbackAddress || norm.isAnyLocalAddress || norm.isLinkLocalAddress ||
+                norm.isMulticastAddress || norm.isSiteLocalAddress
+            ) {
+                return true
+            }
+            if (norm is Inet4Address) {
+                val b = norm.address
+                val b0 = b[0].toInt() and 0xFF
+                val b1 = b[1].toInt() and 0xFF
+                val b2 = b[2].toInt() and 0xFF
+                if (b0 == 0 || b0 == 10 || b0 == 127) return true
+                if (b0 == 100 && b1 in 64..127) return true
+                if (b0 == 169 && b1 == 254) return true
+                if (b0 == 172 && b1 in 16..31) return true
+                if (b0 == 192 && b1 == 168) return true
+                if (b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)) return true
+                if (b0 == 198 && (b1 == 18 || b1 == 19 || (b1 == 51 && b2 == 100))) return true
+                if (b0 == 203 && b1 == 0 && b2 == 113) return true
+                if (b0 >= 224) return true
+                return false
+            }
+            if (norm is Inet6Address) {
+                val b = norm.address
+                val b0 = b[0].toInt() and 0xFF
+                val b1 = b[1].toInt() and 0xFF
+                val b2 = b[2].toInt() and 0xFF
+                val b3 = b[3].toInt() and 0xFF
+                if ((b0 and 0xFE) == 0xFC) return true
+                if (b0 == 0x00 && b1 == 0x64 && b2 == 0xFF && b3 == 0x9B) return true
+                return false
+            }
+            return true
+        }
+
+        private fun parseLiteralIp(raw: String): InetAddress? {
+            val s = raw.trim().trimStart('[').trimEnd(']')
+            if (s.isEmpty() || s.length > 45) return null
+            if (!s.contains(':')) {
+                val parts = s.split('.')
+                if (parts.size != 4) return null
+                val bytes = ByteArray(4)
+                for (i in 0 until 4) {
+                    val p = parts[i]
+                    if (p.isEmpty() || p.length > 3 || !p.all { it.isDigit() }) return null
+                    if (p.length > 1 && p.startsWith('0')) return null
+                    val v = p.toIntOrNull() ?: return null
+                    if (v !in 0..255) return null
+                    bytes[i] = v.toByte()
+                }
+                return runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
+            }
+            if (!s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) return null
+            val colonCount = s.count { it == ':' }
+            if (colonCount < 2 || colonCount > 7) return null
+            return runCatching { InetAddress.getByName("[$s]") }.getOrNull()
         }
 
         private fun isNonCanonicalNumericHost(host: String): Boolean {
-            val labels = host.split('.').filter { it.isNotEmpty() }
-            if (labels.isEmpty()) return true
-            val allNumeric = labels.all { lbl ->
-                if (lbl.startsWith("0x", ignoreCase = true)) {
-                    lbl.length > 2 && lbl.substring(2).all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
-                } else {
-                    lbl.all { it in '0'..'9' }
+            val h = host.trim().trimStart('[').trimEnd(']').trimEnd('.').lowercase(Locale.US)
+            if (h.isEmpty()) return true
+            if (h.toLongOrNull() != null || h.startsWith("0x")) return true
+            val parts = h.split('.')
+            if (parts.size in 2..4 && parts.all { p -> p.startsWith("0x", true) || (p.isNotEmpty() && p.all { it.isDigit() }) }) {
+                if (parts.size != 4) return true
+                for (p in parts) {
+                    if (p.startsWith("0x", true)) return true
+                    if (p.length > 1 && p.startsWith("0")) return true
+                    val v = p.toIntOrNull() ?: return true
+                    if (v !in 0..255) return true
                 }
             }
-            if (!allNumeric) return false
-            if (labels.size != 4) return true
-            return labels.any { lbl ->
-                (lbl.length > 1 && lbl.startsWith('0')) ||
-                    lbl.startsWith("0x", ignoreCase = true) ||
-                    (lbl.toIntOrNull()?.let { it !in 0..255 } ?: true)
-            }
-        }
-
-        private fun isLiteralIpHost(host: String): Boolean {
-            if (host.contains(':')) return true
-            val labels = host.split('.')
-            return labels.size == 4 && labels.all { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' } }
+            return false
         }
 
         private fun isAllowedMediaUrl(url: String): Boolean {
@@ -144,22 +205,20 @@ class CastPlayerActivity : Activity() {
                 return false
             }
             val scheme = parsed.scheme?.lowercase(Locale.US) ?: return false
-            if (scheme != "http" && scheme != "https") return false
+            // Strictly enforce HTTPS for remote cast media URLs (matches network_security_config)
+            if (scheme != "https") return false
             val auth = parsed.encodedAuthority ?: return false
             if (auth.contains('@') || !parsed.userInfo.isNullOrEmpty()) return false
             val rawHost = parsed.host?.trimEnd('.')?.lowercase(Locale.US) ?: return false
             val cleanHost = rawHost.removePrefix("[").removeSuffix("]")
             if (cleanHost.isEmpty() || cleanHost.contains('%')) return false
-            if (cleanHost == "localhost" || cleanHost.endsWith(".localhost") || cleanHost == "0.0.0.0") {
+            if (cleanHost == "localhost" || cleanHost.endsWith(".localhost") || cleanHost.endsWith(".local") || cleanHost == "0.0.0.0") {
                 return false
             }
             if (isNonCanonicalNumericHost(cleanHost)) return false
-            if (isLiteralIpHost(cleanHost)) {
-                return try {
-                    !isForbiddenIp(InetAddress.getByName(cleanHost))
-                } catch (_: Throwable) {
-                    false
-                }
+            val literalIp = parseLiteralIp(cleanHost)
+            if (literalIp != null) {
+                return !isForbiddenIp(literalIp)
             }
             return true
         }
@@ -184,8 +243,11 @@ class CastPlayerActivity : Activity() {
                 }
                 var conn: HttpURLConnection? = null
                 try {
+                    // Use bounded GET (Range: bytes=0-0) rather than HEAD to defeat HEAD-vs-GET redirect SSRF cloaking
                     conn = (parsedUrl.openConnection() as? HttpURLConnection) ?: return null
-                    conn.requestMethod = "HEAD"
+                    inflightConn.getAndSet(conn)?.let { old -> runCatching { old.disconnect() } }
+                    conn.requestMethod = "GET"
+                    conn.setRequestProperty("Range", "bytes=0-0")
                     conn.instanceFollowRedirects = false
                     conn.connectTimeout = 3000
                     conn.readTimeout = 3000
@@ -195,10 +257,20 @@ class CastPlayerActivity : Activity() {
                         current = URL(parsedUrl, loc).toString()
                         continue
                     }
+                    if (code !in 200..299) return null
+                    // Reject playlist manifests that could cause MediaPlayer to fetch unvalidated internal sub-URIs
+                    val ctype = conn.contentType?.lowercase(Locale.US).orEmpty()
+                    val pathLower = parsedUrl.path.lowercase(Locale.US)
+                    if (ctype.contains("mpegurl") || ctype.contains("dash+xml") ||
+                        pathLower.endsWith(".m3u8") || pathLower.endsWith(".m3u") || pathLower.endsWith(".mpd")
+                    ) {
+                        return null
+                    }
                     return current
                 } catch (_: Throwable) {
                     return null
                 } finally {
+                    inflightConn.compareAndSet(conn, null)
                     try {
                         conn?.disconnect()
                     } catch (_: Throwable) {
@@ -208,14 +280,12 @@ class CastPlayerActivity : Activity() {
             return null
         }
 
-        private fun isInsideCacheDir(ctx: Context, filePath: String): Boolean {
-            return try {
-                val target = File(filePath).canonicalFile.path
-                val cacheRoot = ctx.cacheDir.canonicalFile.path + File.separator
-                target.startsWith(cacheRoot)
-            } catch (_: Throwable) {
-                false
-            }
+        private fun isInsideCacheDir(ctx: Context, filePath: String): Boolean = try {
+            val target = File(filePath).canonicalFile.path
+            val cacheRoot = ctx.cacheDir.canonicalFile.path + File.separator
+            target.startsWith(cacheRoot)
+        } catch (_: Throwable) {
+            false
         }
 
         fun launchVideo(
@@ -238,7 +308,6 @@ class CastPlayerActivity : Activity() {
                     stateRate = 1f
                     stateTitle = title.ifBlank { "Cast Video" }
                     stateSource = source.ifBlank { "AirPlay" }
-                    stateMediaUrl = cleanUrl
                 }
                 val intent = Intent(ctx, CastPlayerActivity::class.java).apply {
                     putExtra(EXTRA_MODE, MODE_VIDEO)
@@ -256,11 +325,7 @@ class CastPlayerActivity : Activity() {
             }
         }
 
-        fun launchPhoto(
-            ctx: Context,
-            filePath: String,
-            source: String,
-        ): Boolean {
+        fun launchPhoto(ctx: Context, filePath: String, source: String): Boolean {
             if (filePath.isBlank() || !isInsideCacheDir(ctx, filePath)) return false
             return try {
                 synchronized(stateLock) {
@@ -272,7 +337,6 @@ class CastPlayerActivity : Activity() {
                     stateRate = 0f
                     stateTitle = File(filePath).name
                     stateSource = source.ifBlank { "AirPlay" }
-                    stateMediaUrl = filePath
                 }
                 val intent = Intent(ctx, CastPlayerActivity::class.java).apply {
                     putExtra(EXTRA_MODE, MODE_PHOTO)
@@ -291,27 +355,21 @@ class CastPlayerActivity : Activity() {
 
         fun remoteSetRate(rate: Float) {
             val inst = activeInstance?.get() ?: return
-            inst.runOnUiThread {
-                inst.applyRate(rate)
-            }
+            inst.runOnUiThread { inst.applyRate(rate) }
         }
 
         fun remoteSeek(posSec: Double) {
             val inst = activeInstance?.get() ?: return
-            inst.runOnUiThread {
-                inst.seekToSec(posSec)
-            }
+            inst.runOnUiThread { inst.seekToSec(posSec) }
         }
 
         fun remoteStop() {
             val inst = activeInstance?.get()
             resetState()
-            if (inst != null) {
-                inst.runOnUiThread {
-                    try {
-                        inst.finish()
-                    } catch (_: Throwable) {
-                    }
+            inst?.runOnUiThread {
+                try {
+                    inst.finish()
+                } catch (_: Throwable) {
                 }
             }
         }
@@ -331,6 +389,7 @@ class CastPlayerActivity : Activity() {
     private var isVideoMode = false
     private var pendingSeekMs = 0
     private var videoPrepared = false
+
     @Volatile
     private var videoLoadGen = 0L
 
@@ -372,12 +431,10 @@ class CastPlayerActivity : Activity() {
         handleCastIntent(intent)
     }
 
-    override fun onNewIntent(intent: Intent?) {
+    override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent != null) {
-            handleCastIntent(intent)
-        }
+        handleCastIntent(intent)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -386,18 +443,22 @@ class CastPlayerActivity : Activity() {
     }
 
     override fun onDestroy() {
+        cancelInflightProbe()
         mainHandler.removeCallbacks(hideOsdRunnable)
         mainHandler.removeCallbacks(pollRunnable)
         try {
-            videoView.stopPlayback()
+            if (::videoView.isInitialized) videoView.stopPlayback()
         } catch (_: Throwable) {
+        }
+        if (::imageView.isInitialized) {
+            imageView.setImageDrawable(null)
         }
         currentBitmap?.recycle()
         currentBitmap = null
         if (activeInstance?.get() === this) {
             activeInstance = null
+            resetState()
         }
-        resetState()
         super.onDestroy()
     }
 
@@ -413,24 +474,17 @@ class CastPlayerActivity : Activity() {
             )
     }
 
-    private fun dp(v: Int): Int {
-        return TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            v.toFloat(),
-            resources.displayMetrics
-        ).roundToInt()
-    }
+    private fun dp(v: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).roundToInt()
 
     private fun buildUi() {
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-        }
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
         videoView = VideoView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
+                Gravity.CENTER,
             )
             visibility = View.GONE
         }
@@ -440,7 +494,7 @@ class CastPlayerActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
+                Gravity.CENTER,
             )
             scaleType = ImageView.ScaleType.FIT_CENTER
             visibility = View.GONE
@@ -460,7 +514,7 @@ class CastPlayerActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
+                Gravity.BOTTOM,
             ).apply {
                 leftMargin = dp(42)
                 rightMargin = dp(42)
@@ -494,11 +548,7 @@ class CastPlayerActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
-            layoutParams = LinearLayout.LayoutParams(
-                0,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                1f
-            ).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 leftMargin = dp(12)
             }
         }
@@ -515,10 +565,7 @@ class CastPlayerActivity : Activity() {
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000
             progress = 0
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(6)
-            ).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(6)).apply {
                 topMargin = dp(10)
             }
         }
@@ -530,10 +577,8 @@ class CastPlayerActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = dp(8)
-            }
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) }
         }
         osdBar.addView(hintView)
 
@@ -543,7 +588,11 @@ class CastPlayerActivity : Activity() {
 
     private fun handleCastIntent(intent: Intent) {
         val mode = intent.getStringExtra(EXTRA_MODE) ?: MODE_VIDEO
-        val url = intent.getStringExtra(EXTRA_URL) ?: return
+        val url = intent.getStringExtra(EXTRA_URL)
+        if (url.isNullOrBlank()) {
+            finish()
+            return
+        }
         val title = intent.getStringExtra(EXTRA_TITLE) ?: ""
         val source = intent.getStringExtra(EXTRA_SOURCE) ?: "AirPlay"
         val startPosSec = intent.getDoubleExtra(EXTRA_START_POS, 0.0)
@@ -562,12 +611,11 @@ class CastPlayerActivity : Activity() {
             finish()
             return
         }
+        cancelInflightProbe()
         val gen = ++videoLoadGen
         isVideoMode = true
         videoPrepared = false
-        pendingSeekMs = (sanitizeSeconds(startPosSec) * 1000.0)
-            .coerceAtMost(Int.MAX_VALUE.toDouble())
-            .roundToInt()
+        pendingSeekMs = (sanitizeSeconds(startPosSec) * 1000.0).coerceAtMost(Int.MAX_VALUE.toDouble()).roundToInt()
 
         mainHandler.removeCallbacks(pollRunnable)
         imageView.visibility = View.GONE
@@ -583,6 +631,7 @@ class CastPlayerActivity : Activity() {
         }
 
         videoView.setOnPreparedListener { mp: MediaPlayer ->
+            if (videoLoadGen != gen || !isVideoMode || isFinishing || isDestroyed) return@setOnPreparedListener
             videoPrepared = true
             val durMs = mp.duration.coerceAtLeast(0)
             if (pendingSeekMs > 0 && (durMs == 0 || pendingSeekMs < durMs)) {
@@ -600,14 +649,16 @@ class CastPlayerActivity : Activity() {
                 stateRate = 1f
                 stateTitle = title
                 stateSource = source
-                stateMediaUrl = url
             }
             videoView.start()
+            mainHandler.removeCallbacks(pollRunnable)
+            mainHandler.post(pollRunnable)
             updateOsdProgress(videoView.currentPosition, durMs, true)
             showOsd(true)
         }
 
         videoView.setOnCompletionListener {
+            if (videoLoadGen != gen || !isVideoMode) return@setOnCompletionListener
             synchronized(stateLock) {
                 stateIsPlaying = false
                 stateRate = 0f
@@ -617,6 +668,7 @@ class CastPlayerActivity : Activity() {
         }
 
         videoView.setOnErrorListener { _, what, extra ->
+            if (videoLoadGen != gen || !isVideoMode) return@setOnErrorListener true
             timeView.text = "Playback error ($what/$extra)"
             synchronized(stateLock) {
                 stateIsPlaying = false
@@ -627,28 +679,27 @@ class CastPlayerActivity : Activity() {
         }
 
         showOsd(true)
-        Thread {
+        val actRef = WeakReference(this)
+        mediaIoExecutor.execute {
             val safeUrl = resolveSafeVideoUrl(url)
             mainHandler.post {
-                if (isFinishing || isDestroyed || !isVideoMode || videoLoadGen != gen) {
-                    return@post
-                }
+                val act = actRef.get() ?: return@post
+                if (act.isFinishing || act.isDestroyed || !act.isVideoMode || act.videoLoadGen != gen) return@post
                 if (safeUrl == null) {
-                    timeView.text = "Blocked unsafe cast URL"
+                    act.timeView.text = "Blocked unsafe cast URL (HTTPS direct media required)"
                     synchronized(stateLock) {
                         stateActive = false
                         stateIsPlaying = false
                         stateRate = 0f
                     }
-                    showOsd(true)
+                    act.showOsd(true)
                     return@post
                 }
-                videoView.setVideoURI(Uri.parse(safeUrl))
-                videoView.start()
-                mainHandler.post(pollRunnable)
-                showOsd(true)
+                act.videoView.setVideoURI(Uri.parse(safeUrl))
+                act.videoView.start()
+                act.showOsd(true)
             }
-        }.start()
+        }
     }
 
     private fun showPhoto(filePath: String, title: String, source: String) {
@@ -656,7 +707,8 @@ class CastPlayerActivity : Activity() {
             finish()
             return
         }
-        ++videoLoadGen
+        cancelInflightProbe()
+        val gen = ++videoLoadGen
         isVideoMode = false
         videoPrepared = false
         mainHandler.removeCallbacks(pollRunnable)
@@ -668,17 +720,8 @@ class CastPlayerActivity : Activity() {
         imageView.visibility = View.VISIBLE
         progressBar.visibility = View.GONE
 
-        val decoded = decodeSampledBitmap(filePath, 3840, 2160)
-        if (decoded != null) {
-            currentBitmap?.recycle()
-            currentBitmap = decoded
-            imageView.setImageBitmap(decoded)
-            timeView.text = "${decoded.width}×${decoded.height}"
-        } else {
-            timeView.text = "Unable to decode photo"
-        }
-
         titleView.text = title
+        timeView.text = "Loading photo..."
         hintView.text = "BACK Close"
         synchronized(stateLock) {
             stateActive = true
@@ -689,38 +732,55 @@ class CastPlayerActivity : Activity() {
             stateRate = 0f
             stateTitle = title
             stateSource = source
-            stateMediaUrl = filePath
         }
         showOsd(true)
+
+        val actRef = WeakReference(this)
+        mediaIoExecutor.execute {
+            val decoded = decodeSampledBitmap(filePath, 1920, 1080)
+            mainHandler.post {
+                val act = actRef.get()
+                if (act == null || act.isFinishing || act.isDestroyed || act.isVideoMode || act.videoLoadGen != gen) {
+                    decoded?.recycle()
+                    return@post
+                }
+                if (decoded != null) {
+                    val prev = act.currentBitmap
+                    act.currentBitmap = decoded
+                    act.imageView.setImageBitmap(decoded)
+                    if (prev != null && prev !== decoded) prev.recycle()
+                    act.timeView.text = "${decoded.width}×${decoded.height}"
+                } else {
+                    act.timeView.text = "Unable to decode photo"
+                }
+                act.showOsd(true)
+            }
+        }
     }
 
-    private fun decodeSampledBitmap(path: String, reqW: Int, reqH: Int): Bitmap? {
-        return try {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, opts)
-            val h = opts.outHeight
-            val w = opts.outWidth
-            if (w <= 0 || h <= 0 || w > 16_384 || h > 16_384 || w.toLong() * h.toLong() > 32_000_000L) {
-                return null
-            }
+    private fun decodeSampledBitmap(path: String, reqW: Int, reqH: Int): Bitmap? = try {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        val h = opts.outHeight
+        val w = opts.outWidth
+        if (w <= 0 || h <= 0 || w > 16_384 || h > 16_384 || w.toLong() * h.toLong() > 32_000_000L) {
+            null
+        } else {
             var sample = 1
-            while (
-                (h / sample) > reqH
-                || (w / sample) > reqW
-                || ((w.toLong() / sample) * (h.toLong() / sample) * 4L) > 64_000_000L
-            ) {
+            while ((h / sample) > reqH || (w / sample) > reqW || ((w.toLong() / sample) * (h.toLong() / sample) * 4L) > 64_000_000L) {
                 sample *= 2
             }
             val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
             val bmp = BitmapFactory.decodeFile(path, decOpts)
             if (bmp != null && bmp.byteCount > 64_000_000) {
                 bmp.recycle()
-                return null
+                null
+            } else {
+                bmp
             }
-            bmp
-        } catch (_: Throwable) {
-            null
         }
+    } catch (_: Throwable) {
+        null
     }
 
     private fun applyRate(rate: Float) {
@@ -747,9 +807,7 @@ class CastPlayerActivity : Activity() {
 
     private fun seekToSec(posSec: Double) {
         if (!isVideoMode || !::videoView.isInitialized) return
-        val ms = (sanitizeSeconds(posSec) * 1000.0)
-            .coerceAtMost(Int.MAX_VALUE.toDouble())
-            .roundToInt()
+        val ms = (sanitizeSeconds(posSec) * 1000.0).coerceAtMost(Int.MAX_VALUE.toDouble()).roundToInt()
         if (!videoPrepared) {
             pendingSeekMs = ms
             return
@@ -758,9 +816,7 @@ class CastPlayerActivity : Activity() {
             val dur = videoView.duration.coerceAtLeast(0)
             val clamped = if (dur > 0) ms.coerceIn(0, dur) else ms
             videoView.seekTo(clamped)
-            synchronized(stateLock) {
-                statePositionSec = clamped / 1000.0
-            }
+            synchronized(stateLock) { statePositionSec = clamped / 1000.0 }
             updateOsdProgress(clamped, dur, videoView.isPlaying)
             showOsd(true)
         } catch (_: Throwable) {
@@ -784,11 +840,8 @@ class CastPlayerActivity : Activity() {
         val h = s / 3600
         val m = (s % 3600) / 60
         val rem = s % 60
-        return if (h > 0) {
-            String.format(Locale.US, "%d:%02d:%02d", h, m, rem)
-        } else {
-            String.format(Locale.US, "%02d:%02d", m, rem)
-        }
+        return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, rem)
+        else String.format(Locale.US, "%02d:%02d", m, rem)
     }
 
     private fun showOsd(autoHide: Boolean) {
@@ -796,9 +849,7 @@ class CastPlayerActivity : Activity() {
         osdBar.animate().cancel()
         osdBar.visibility = View.VISIBLE
         osdBar.alpha = 1f
-        if (autoHide) {
-            mainHandler.postDelayed(hideOsdRunnable, 4500)
-        }
+        if (autoHide) mainHandler.postDelayed(hideOsdRunnable, 4500)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -806,33 +857,28 @@ class CastPlayerActivity : Activity() {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_BACK,
                 KeyEvent.KEYCODE_ESCAPE,
-                KeyEvent.KEYCODE_MEDIA_STOP -> {
+                KeyEvent.KEYCODE_MEDIA_STOP,
+                -> {
                     finish()
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_CENTER,
                 KeyEvent.KEYCODE_ENTER,
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    if (isVideoMode) {
-                        val nextRate = if (videoView.isPlaying) 0f else 1f
-                        applyRate(nextRate)
-                    } else {
-                        showOsd(true)
-                    }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                -> {
+                    if (isVideoMode) applyRate(if (videoView.isPlaying) 0f else 1f) else showOsd(true)
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                    if (isVideoMode) {
-                        seekToSec((videoView.currentPosition / 1000.0) - 15.0)
-                    }
+                KeyEvent.KEYCODE_MEDIA_REWIND,
+                -> {
+                    if (isVideoMode) seekToSec((videoView.currentPosition / 1000.0) - 15.0)
                     return true
                 }
                 KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                    if (isVideoMode) {
-                        seekToSec((videoView.currentPosition / 1000.0) + 15.0)
-                    }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                -> {
+                    if (isVideoMode) seekToSec((videoView.currentPosition / 1000.0) + 15.0)
                     return true
                 }
                 else -> showOsd(true)
