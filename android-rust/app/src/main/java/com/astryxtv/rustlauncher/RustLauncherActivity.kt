@@ -174,7 +174,8 @@ class RustLauncherActivity : NativeActivity() {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        if (intent?.hasCategory(Intent.CATEGORY_HOME) == true) {
+        if (intent != null) setIntent(intent)
+        if (intent?.hasCategory(Intent.CATEGORY_HOME) == true || intent?.action == Intent.ACTION_MAIN) {
             try {
                 nativeOnHomePressed()
             } catch (_: UnsatisfiedLinkError) {

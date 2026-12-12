@@ -40,6 +40,7 @@ static HOME_PRESSED: AtomicBool = AtomicBool::new(false);
 static STATUS_REFRESH_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PACKAGES_CHANGED: AtomicBool = AtomicBool::new(false);
 static IS_PAUSED: AtomicBool = AtomicBool::new(false);
+static RESUMED_FLAG: AtomicBool = AtomicBool::new(false);
 static TRIM_MEMORY_LEVEL: AtomicI32 = AtomicI32::new(0);
 
 pub fn init(vm_ptr: *mut c_void, activity_ptr: *mut c_void) {
@@ -52,6 +53,10 @@ pub fn set_egui_ctx(ctx: egui::Context) {
 
 pub fn is_paused() -> bool {
     IS_PAUSED.load(Ordering::SeqCst)
+}
+
+pub fn take_resumed() -> bool {
+    RESUMED_FLAG.swap(false, Ordering::SeqCst)
 }
 
 pub fn take_back_pressed() -> bool {
@@ -151,6 +156,7 @@ pub extern "system" fn Java_com_astryxtv_rustlauncher_RustLauncherActivity_nativ
     _obj: JObject,
 ) {
     IS_PAUSED.store(false, Ordering::SeqCst);
+    RESUMED_FLAG.store(true, Ordering::SeqCst);
     if let Some(ctx) = EGUI_CTX.get() {
         ctx.request_repaint();
     }

@@ -10625,8 +10625,12 @@ impl eframe::App for AstryxTvApp {
             }
             return;
         }
-        if self.was_paused {
+        let resumed = bridge::take_resumed();
+        if self.was_paused || resumed {
             self.was_paused = false;
+            // Returning from another app/video must always land on Home with a fresh idle timer
+            self.last_input_at = Instant::now();
+            self.ambient_active = false;
             if self.wallpaper_tex.is_none() && !self.active_scene().is_procedural_shader() {
                 self.ensure_wallpaper(ctx.clone());
             }
@@ -10708,12 +10712,26 @@ impl eframe::App for AstryxTvApp {
             }
         }
 
+        // Pressing the TV remote HOME button dismisses any active modal/screensaver and returns cleanly to Home.
+        // Handled BEFORE the ambient idle check so Home always wakes/returns to Home instead of being skipped.
+        let home_pressed = bridge::take_home_pressed();
+        if home_pressed {
+            self.modal_stack.clear();
+            self.modal = ActiveModal::None;
+            self.modal_close_focused = false;
+            self.active_folder_idx = None;
+            self.ambient_active = false;
+            self.last_input_at = Instant::now();
+        }
+
         // Track user input for Ambient Clock Screensaver auto-idle
-        let had_input = ctx.input(|i| {
-            !i.events.is_empty()
-                || i.pointer.any_pressed()
-                || i.pointer.any_released()
-        });
+        let had_input = home_pressed
+            || ctx.input(|i| {
+                !i.events.is_empty()
+                    || i.pointer.any_pressed()
+                    || i.pointer.any_released()
+            })
+            || (self.ambient_active && (bridge::take_back_pressed() || bridge::take_menu_pressed()));
         if had_input {
             self.last_input_at = Instant::now();
             if self.ambient_active {
@@ -11039,15 +11057,6 @@ impl eframe::App for AstryxTvApp {
             bridge::refresh_google_cast_discovery();
             self.spawn_refresh_cast_env(ctx.clone());
             self.open_modal(ActiveModal::CastHub);
-        }
-
-        // Pressing the TV remote HOME button dismisses any active modal and returns cleanly to Home
-        if bridge::take_home_pressed() {
-            self.modal_stack.clear();
-            self.modal = ActiveModal::None;
-            self.modal_close_focused = false;
-            self.ambient_active = false;
-            self.last_input_at = Instant::now();
         }
 
         // Active modal overlay
