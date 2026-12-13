@@ -690,11 +690,11 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <button class="sec" onclick="post('/api/scene','ClearNight')">Starry Night</button>
     </div>
     <div class="row">
-      <button class="sec" onclick="post('/api/screensaver-style','Classic')">SS: Classic</button>
-      <button class="sec" onclick="post('/api/screensaver-style','GlassCard')">SS: Glass</button>
-      <button class="sec" onclick="post('/api/screensaver-style','MinimalClock')">SS: Minimal</button>
-      <button class="sec" onclick="post('/api/screensaver-style','EditorialSplit')">SS: Split</button>
-      <button class="sec" onclick="post('/api/screensaver-style','NeonRing')">SS: Neon Dial</button>
+      <button class="sec" onclick="post('/api/screensaver-style','Astrolabe')">SS: Astrolabe</button>
+      <button class="sec" onclick="post('/api/screensaver-style','FlipClock')">SS: Flip Clock</button>
+      <button class="sec" onclick="post('/api/screensaver-style','Orrery')">SS: Orrery</button>
+      <button class="sec" onclick="post('/api/screensaver-style','TelemetryHud')">SS: Telemetry</button>
+      <button class="sec" onclick="post('/api/screensaver-style','GlassBento')">SS: Glass Bento</button>
     </div>
   </div>
 

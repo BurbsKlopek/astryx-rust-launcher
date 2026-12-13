@@ -9,7 +9,7 @@ use crate::updater::{self, ReleaseInfo, UpdateCheckOutcome};
 use crate::weather::{self, WeatherData};
 use crate::weather_fx::{self, WeatherFxParams};
 use crate::web_server::{self, WebCmd, WEB_COMPANION_PORT};
-use chrono::{Local, Timelike};
+use chrono::{Datelike, Local, NaiveDate, Timelike};
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, FontId, Key, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
@@ -1227,13 +1227,7 @@ impl AstryxTvApp {
                     }
                 }
                 WebCmd::SetScreensaverStyle(name) => {
-                    self.config.screensaver_style = match name.as_str() {
-                        "GlassCard" => ScreensaverStyle::GlassCard,
-                        "MinimalClock" => ScreensaverStyle::MinimalClock,
-                        "EditorialSplit" => ScreensaverStyle::EditorialSplit,
-                        "NeonRing" => ScreensaverStyle::NeonRing,
-                        _ => ScreensaverStyle::Classic,
-                    };
+                    self.config.screensaver_style = ScreensaverStyle::from_name_or_legacy(&name);
                     self.save_config();
                     self.show_toast(format!(
                         "Screensaver Style: {}",
@@ -3694,183 +3688,98 @@ impl AstryxTvApp {
 
             let c = Pos2::new(rect.center().x, rect.center().y - 8.0);
             match self.config.screensaver_style {
-                ScreensaverStyle::Classic => {
+                ScreensaverStyle::Astrolabe => {
+                    let r = 46.0_f32;
+                    p.circle_filled(c, r, Color32::from_rgba_unmultiplied(12, 18, 34, 210));
+                    p.circle_stroke(c, r, Stroke::new(1.8_f32, accent));
+                    for i in 0..12 {
+                        let a = (i as f32) * std::f32::consts::TAU / 12.0 - std::f32::consts::FRAC_PI_2;
+                        p.line_segment(
+                            [
+                                Pos2::new(c.x + a.cos() * (r - 6.0), c.y + a.sin() * (r - 6.0)),
+                                Pos2::new(c.x + a.cos() * (r - 2.0), c.y + a.sin() * (r - 2.0)),
+                            ],
+                            Stroke::new(1.2_f32, if i % 3 == 0 { accent } else { Color32::from_rgba_unmultiplied(230, 240, 255, 160) }),
+                        );
+                    }
+                    p.line_segment([c, c + Vec2::new(-16.0, -14.0)], Stroke::new(2.2_f32, Color32::WHITE));
+                    p.line_segment([c, c + Vec2::new(22.0, -18.0)], Stroke::new(1.5_f32, accent));
                     p.text(
-                        c + Vec2::new(0.0, -14.0),
+                        c + Vec2::new(0.0, 22.0),
                         Align2::CENTER_CENTER,
-                        time_str,
-                        FontId::proportional(38.0),
+                        &time_str[..time_str.len().min(5)],
+                        FontId::proportional(12.0),
                         Color32::WHITE,
                     );
-                    p.text(
-                        c + Vec2::new(0.0, 14.0),
-                        Align2::CENTER_CENTER,
-                        date_short,
-                        FontId::proportional(11.5),
-                        Color32::from_rgb(206, 220, 242),
-                    );
-                    p.text(
-                        c + Vec2::new(0.0, 30.0),
-                        Align2::CENTER_CENTER,
-                        &temp_str,
-                        FontId::proportional(11.0),
-                        accent,
-                    );
                 }
-                ScreensaverStyle::GlassCard => {
-                    let card = Rect::from_center_size(c, Vec2::new(205.0, 96.0));
-                    p.rect_filled(
-                        card,
-                        CornerRadius::same(16),
-                        Color32::from_rgba_unmultiplied(12, 18, 34, 195),
-                    );
-                    p.rect_stroke(
-                        card,
-                        CornerRadius::same(16),
-                        Stroke::new(
-                            1.3_f32,
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 155),
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
+                ScreensaverStyle::FlipClock => {
+                    let parts: Vec<&str> = time_str.split(':').collect();
+                    let h_txt = parts.first().copied().unwrap_or("21");
+                    let m_txt = parts.get(1).copied().unwrap_or("42");
+                    for (idx, txt) in [h_txt, m_txt].iter().enumerate() {
+                        let cx = c.x + if idx == 0 { -34.0 } else { 34.0 };
+                        let card = Rect::from_center_size(Pos2::new(cx, c.y - 4.0), Vec2::new(56.0, 62.0));
+                        p.rect_filled(card, CornerRadius::same(10), Color32::from_rgba_unmultiplied(18, 26, 44, 224));
+                        p.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 72)), egui::StrokeKind::Inside);
+                        p.text(card.center(), Align2::CENTER_CENTER, *txt, FontId::proportional(26.0), Color32::WHITE);
+                        p.line_segment(
+                            [Pos2::new(card.left(), card.center().y), Pos2::new(card.right(), card.center().y)],
+                            Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 185)),
+                        );
+                    }
                     p.text(
-                        c + Vec2::new(0.0, -18.0),
+                        c + Vec2::new(0.0, 38.0),
                         Align2::CENTER_CENTER,
-                        time_str,
-                        FontId::proportional(32.0),
-                        Color32::WHITE,
-                    );
-                    p.rect_filled(
-                        Rect::from_center_size(c + Vec2::new(0.0, 4.0), Vec2::new(56.0, 2.0)),
-                        CornerRadius::same(1),
-                        accent,
-                    );
-                    p.text(
-                        c + Vec2::new(0.0, 18.0),
-                        Align2::CENTER_CENTER,
-                        date_short,
-                        FontId::proportional(10.5),
-                        Color32::from_rgb(206, 220, 242),
-                    );
-                    p.text(
-                        c + Vec2::new(0.0, 32.0),
-                        Align2::CENTER_CENTER,
-                        format!("{city_short} · {temp_str}"),
-                        FontId::proportional(10.0),
-                        accent,
-                    );
-                }
-                ScreensaverStyle::MinimalClock => {
-                    p.text(
-                        c,
-                        Align2::CENTER_CENTER,
-                        time_str,
-                        FontId::proportional(48.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 242),
-                    );
-                    p.rect_filled(
-                        Rect::from_center_size(c + Vec2::new(0.0, 30.0), Vec2::new(42.0, 1.5)),
-                        CornerRadius::same(1),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 80),
-                    );
-                }
-                ScreensaverStyle::EditorialSplit => {
-                    let card = Rect::from_center_size(c, Vec2::new(248.0, 74.0));
-                    p.rect_filled(
-                        card,
-                        CornerRadius::same(14),
-                        Color32::from_rgba_unmultiplied(8, 12, 22, 165),
-                    );
-                    p.rect_stroke(
-                        card,
-                        CornerRadius::same(14),
-                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-                        egui::StrokeKind::Inside,
-                    );
-                    p.text(
-                        Pos2::new(c.x - 16.0, c.y),
-                        Align2::RIGHT_CENTER,
-                        time_str,
-                        FontId::proportional(33.0),
-                        Color32::WHITE,
-                    );
-                    p.rect_filled(
-                        Rect::from_center_size(Pos2::new(c.x - 4.0, c.y), Vec2::new(2.5, 42.0)),
-                        CornerRadius::same(2),
-                        accent,
-                    );
-                    p.text(
-                        Pos2::new(c.x + 8.0, c.y - 13.0),
-                        Align2::LEFT_CENTER,
-                        date_short.to_uppercase(),
-                        FontId::proportional(10.5),
-                        Color32::from_rgb(228, 236, 250),
-                    );
-                    p.text(
-                        Pos2::new(c.x + 8.0, c.y + 1.0),
-                        Align2::LEFT_CENTER,
-                        city_short,
-                        FontId::proportional(10.0),
-                        Color32::from_rgb(164, 180, 206),
-                    );
-                    p.text(
-                        Pos2::new(c.x + 8.0, c.y + 15.0),
-                        Align2::LEFT_CENTER,
-                        &temp_str,
-                        FontId::proportional(10.0),
-                        accent,
-                    );
-                }
-                ScreensaverStyle::NeonRing => {
-                    let r = 52.0_f32;
-                    p.circle_filled(c, r - 3.0, Color32::from_rgba_unmultiplied(8, 12, 24, 190));
-                    p.circle_stroke(
-                        c,
-                        r + 4.0,
-                        Stroke::new(
-                            1.1_f32,
-                            Color32::from_rgba_unmultiplied(accent2.r(), accent2.g(), accent2.b(), 105),
-                        ),
-                    );
-                    p.circle_stroke(
-                        c,
-                        r,
-                        Stroke::new(
-                            2.2_f32,
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 220),
-                        ),
-                    );
-                    p.text(
-                        c + Vec2::new(0.0, -10.0),
-                        Align2::CENTER_CENTER,
-                        time_str,
-                        FontId::proportional(24.0),
-                        Color32::WHITE,
-                    );
-                    p.text(
-                        c + Vec2::new(0.0, 10.0),
-                        Align2::CENTER_CENTER,
-                        date_short,
-                        FontId::proportional(9.5),
-                        Color32::from_rgb(206, 220, 242),
-                    );
-                    p.text(
-                        c + Vec2::new(0.0, 24.0),
-                        Align2::CENTER_CENTER,
-                        &temp_str,
+                        format!("{date_short} · {temp_str}"),
                         FontId::proportional(9.5),
                         accent,
                     );
+                }
+                ScreensaverStyle::Orrery => {
+                    for (rx, ry, col) in [(76.0_f32, 42.0_f32, accent2), (56.0_f32, 32.0_f32, accent)] {
+                        let mut pts = Vec::with_capacity(37);
+                        for i in 0..=36 {
+                            let a = (i as f32) * std::f32::consts::TAU / 36.0;
+                            pts.push(Pos2::new(c.x + a.cos() * rx, c.y + a.sin() * ry));
+                        }
+                        p.add(egui::Shape::line(pts, Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 120))));
+                    }
+                    p.circle_filled(c, 28.0, Color32::from_rgba_unmultiplied(14, 20, 38, 225));
+                    p.circle_stroke(c, 28.0, Stroke::new(1.5_f32, accent));
+                    p.text(c, Align2::CENTER_CENTER, &time_str[..time_str.len().min(5)], FontId::proportional(15.0), Color32::WHITE);
+                }
+                ScreensaverStyle::TelemetryHud => {
+                    let card = Rect::from_center_size(c, Vec2::new(244.0, 74.0));
+                    p.rect_filled(card, CornerRadius::same(10), Color32::from_rgba_unmultiplied(8, 13, 26, 210));
+                    p.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 165)), egui::StrokeKind::Inside);
+                    p.text(Pos2::new(card.left() + 34.0, c.y), Align2::CENTER_CENTER, &temp_str, FontId::proportional(11.5), accent);
+                    p.text(c + Vec2::new(0.0, -6.0), Align2::CENTER_CENTER, time_str, FontId::proportional(20.0), Color32::WHITE);
+                    p.rect_filled(Rect::from_center_size(c + Vec2::new(0.0, 14.0), Vec2::new(92.0, 3.5)), CornerRadius::same(2), accent);
+                    p.text(Pos2::new(card.right() - 32.0, c.y), Align2::CENTER_CENTER, "HUD", FontId::proportional(10.0), accent2);
+                }
+                ScreensaverStyle::GlassBento => {
+                    let r1 = Rect::from_min_size(Pos2::new(c.x - 90.0, c.y - 38.0), Vec2::new(104.0, 40.0));
+                    let r2 = Rect::from_min_size(Pos2::new(c.x + 20.0, c.y - 38.0), Vec2::new(70.0, 40.0));
+                    let r3 = Rect::from_min_size(Pos2::new(c.x - 90.0, c.y + 8.0), Vec2::new(82.0, 30.0));
+                    let r4 = Rect::from_min_size(Pos2::new(c.x - 2.0, c.y + 8.0), Vec2::new(92.0, 30.0));
+                    for (r, col) in [(r1, Color32::WHITE), (r2, accent), (r3, Color32::from_rgb(190, 210, 240)), (r4, accent2)] {
+                        p.rect_filled(r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(16, 24, 42, 212));
+                        p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110)), egui::StrokeKind::Inside);
+                    }
+                    p.text(r1.center(), Align2::CENTER_CENTER, &time_str[..time_str.len().min(5)], FontId::proportional(17.0), Color32::WHITE);
+                    p.text(r2.center(), Align2::CENTER_CENTER, &temp_str, FontId::proportional(13.0), accent);
+                    p.text(r3.center(), Align2::CENTER_CENTER, "CAL", FontId::proportional(9.5), Color32::from_rgb(200, 216, 240));
+                    p.text(r4.center(), Align2::CENTER_CENTER, "DAY ARC", FontId::proportional(9.5), accent2);
                 }
             }
 
             // Bottom 5-style indicator dots + idle timer badge
             let active_idx = match self.config.screensaver_style {
-                ScreensaverStyle::Classic => 0,
-                ScreensaverStyle::GlassCard => 1,
-                ScreensaverStyle::MinimalClock => 2,
-                ScreensaverStyle::EditorialSplit => 3,
-                ScreensaverStyle::NeonRing => 4,
+                ScreensaverStyle::Astrolabe => 0,
+                ScreensaverStyle::FlipClock => 1,
+                ScreensaverStyle::Orrery => 2,
+                ScreensaverStyle::TelemetryHud => 3,
+                ScreensaverStyle::GlassBento => 4,
             };
             for i in 0..5usize {
                 let x = rect.center().x + (i as f32 - 2.0) * 14.0;
@@ -10414,198 +10323,568 @@ impl AstryxTvApp {
         }
     }
 
+    fn draw_ss_arc(
+        p: &egui::Painter,
+        center: Pos2,
+        r: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        stroke: Stroke,
+        steps: usize,
+    ) {
+        let steps = steps.max(4);
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let deg = start_deg + sweep_deg * (i as f32 / steps as f32);
+            let rad = deg.to_radians();
+            pts.push(Pos2::new(center.x + rad.cos() * r, center.y + rad.sin() * r));
+        }
+        p.add(egui::Shape::line(pts, stroke));
+    }
+
+    fn draw_ss_weather_icon(p: &egui::Painter, center: Pos2, r: f32, accent: Color32) {
+        p.circle_filled(
+            center + Vec2::new(r * 0.26, -r * 0.22),
+            r * 0.50,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 68),
+        );
+        p.circle_filled(
+            center + Vec2::new(r * 0.26, -r * 0.22),
+            r * 0.30,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 218),
+        );
+        let cloud = Color32::from_rgba_unmultiplied(236, 244, 255, 235);
+        p.circle_filled(center + Vec2::new(-r * 0.22, r * 0.14), r * 0.34, cloud);
+        p.circle_filled(center + Vec2::new(r * 0.04, r * 0.02), r * 0.42, cloud);
+        p.circle_filled(center + Vec2::new(r * 0.36, r * 0.18), r * 0.28, cloud);
+        p.rect_filled(
+            Rect::from_min_size(
+                center + Vec2::new(-r * 0.54, r * 0.08),
+                Vec2::new(r * 1.12, r * 0.40),
+            ),
+            CornerRadius::same((r * 0.20).max(2.0) as u8),
+            cloud,
+        );
+    }
+
+    fn draw_ss_horizon_arc(
+        p: &egui::Painter,
+        rect: Rect,
+        day_frac: f32,
+        accent: Color32,
+        accent2: Color32,
+    ) {
+        let base_y = rect.top() + rect.height() * 0.80;
+        let arc_h = rect.height() * 0.64;
+        let x0 = rect.left() + 6.0;
+        let x1 = rect.right() - 6.0;
+        p.line_segment(
+            [Pos2::new(x0, base_y), Pos2::new(x1, base_y)],
+            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40)),
+        );
+        let steps = 40usize;
+        let lit_steps = ((day_frac * steps as f32).round() as usize).clamp(1, steps);
+        let mut full_pts = Vec::with_capacity(steps + 1);
+        let mut lit_pts = Vec::with_capacity(lit_steps + 1);
+        let mut dot_pos = Pos2::new(x0, base_y);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let pt = Pos2::new(x0 + t * (x1 - x0), base_y - (t * std::f32::consts::PI).sin() * arc_h);
+            full_pts.push(pt);
+            if i <= lit_steps {
+                lit_pts.push(pt);
+                dot_pos = pt;
+            }
+        }
+        p.add(egui::Shape::line(
+            full_pts,
+            Stroke::new(2.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        ));
+        let blend = Color32::from_rgb(
+            ((accent.r() as u16 + accent2.r() as u16) / 2) as u8,
+            ((accent.g() as u16 + accent2.g() as u16) / 2) as u8,
+            ((accent.b() as u16 + accent2.b() as u16) / 2) as u8,
+        );
+        p.add(egui::Shape::line(lit_pts, Stroke::new(3.2_f32, blend)));
+        p.circle_filled(
+            dot_pos,
+            9.5,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 88),
+        );
+        p.circle_filled(dot_pos, 4.2, Color32::WHITE);
+    }
+
     fn draw_ambient_screensaver(&self, ctx: &egui::Context) {
         let time_str = self.cached_time_str.clone();
-        let date_str = self.cached_date_str.clone();
         let accent = self.config.accent();
         let accent2 = self.config.accent2();
-        let w_line = self
+        let temp_str = self
             .weather
             .as_ref()
-            .map(|w| format!("{}  ·  {}", self.fmt_temp(w.temp_c), w.condition))
-            .unwrap_or_default();
+            .map(|w| self.fmt_temp(w.temp_c))
+            .unwrap_or_else(|| "--°".to_string());
+        let cond_str = self
+            .weather
+            .as_ref()
+            .map(|w| w.condition)
+            .unwrap_or("Clear");
+        let temp_val = self.weather.as_ref().map(|w| w.temp_c).unwrap_or(12);
 
         // Subtle OLED burn-in protection: orbital minute-based pixel shift
         let now = Local::now();
-        let mins = (now.hour() * 60 + now.minute()) as f32;
+        let hour = now.hour();
+        let min = now.minute();
+        let sec = now.second();
+        let mins = (hour * 60 + min) as f32;
+        let total_secs = (hour * 3600 + min * 60 + sec) as f32;
+        let day_frac = (total_secs / 86400.0).clamp(0.0, 1.0);
+        let day_pct = (day_frac * 100.0).round() as u32;
         let oled_shift = Vec2::new((mins * 0.41).sin() * 44.0, (mins * 0.27).cos() * 26.0);
+        let disp_hour = if self.config.clock_24h {
+            hour
+        } else {
+            let h12 = hour % 12;
+            if h12 == 0 { 12 } else { h12 }
+        };
+        let hh = format!("{:02}", disp_hour);
+        let mm = format!("{:02}", min);
+        let ss = format!("{:02}", sec);
+        let date_short_upper = self.cached_date_short.to_uppercase();
+        let city_upper = self.config.weather_city.to_uppercase();
 
         egui::Area::new(egui::Id::new("ambient_screensaver"))
             .anchor(Align2::CENTER_CENTER, oled_shift)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| match self.config.screensaver_style {
-                ScreensaverStyle::Classic => {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(&time_str)
-                                .font(FontId::proportional(92.0))
-                                .strong()
-                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 238)),
-                        );
-                        ui.label(
-                            RichText::new(&date_str)
-                                .font(FontId::proportional(20.0))
-                                .color(Color32::from_rgba_unmultiplied(215, 228, 246, 200)),
-                        );
-                        if !w_line.is_empty() {
-                            ui.add_space(10.0);
-                            ui.label(
-                                RichText::new(&w_line)
-                                    .font(FontId::proportional(18.0))
-                                    .strong()
-                                    .color(accent),
-                            );
-                        }
-                    });
-                }
-
-                ScreensaverStyle::GlassCard => {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(10, 14, 26, 188))
-                        .stroke(Stroke::new(
-                            1.5_f32,
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 145),
-                        ))
-                        .corner_radius(CornerRadius::same(28))
-                        .inner_margin(egui::Margin::symmetric(48, 34))
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    RichText::new(&time_str)
-                                        .font(FontId::proportional(84.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                ui.add_space(6.0);
-                                let (bar_r, _) =
-                                    ui.allocate_exact_size(Vec2::new(110.0, 2.0), Sense::hover());
-                                ui.painter()
-                                    .rect_filled(bar_r, CornerRadius::same(1), accent);
-                                ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new(&date_str)
-                                        .font(FontId::proportional(18.5))
-                                        .color(Color32::from_rgb(208, 220, 240)),
-                                );
-                                if !w_line.is_empty() {
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(&w_line)
-                                        .font(FontId::proportional(15.5))
-                                        .strong()
-                                        .color(accent),
-                                    );
-                                }
-                            });
-                        });
-                }
-
-                ScreensaverStyle::MinimalClock => {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(&time_str)
-                                .font(FontId::proportional(118.0))
-                                .strong()
-                                .color(Color32::from_rgba_unmultiplied(255, 255, 255, 242)),
-                        );
-                    });
-                }
-
-                ScreensaverStyle::EditorialSplit => {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(8, 12, 22, 152))
-                        .corner_radius(CornerRadius::same(24))
-                        .inner_margin(egui::Margin::symmetric(36, 24))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 22.0;
-                                ui.label(
-                                    RichText::new(&time_str)
-                                        .font(FontId::proportional(82.0))
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                let (div_r, _) =
-                                    ui.allocate_exact_size(Vec2::new(3.0, 74.0), Sense::hover());
-                                ui.painter()
-                                    .rect_filled(div_r, CornerRadius::same(2), accent);
-                                ui.vertical(|ui| {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(date_str.to_uppercase())
-                                            .font(FontId::proportional(14.0))
-                                            .strong()
-                                            .color(Color32::from_rgb(226, 236, 250)),
-                                    );
-                                    if !w_line.is_empty() {
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(&w_line)
-                                                .font(FontId::proportional(16.5))
-                                                .strong()
-                                                .color(accent),
-                                        );
-                                    }
-                                });
-                            });
-                        });
-                }
-
-                ScreensaverStyle::NeonRing => {
-                    let dial_size = Vec2::splat(290.0);
-                    let (rect, _) = ui.allocate_exact_size(dial_size, Sense::hover());
+                ScreensaverStyle::Astrolabe => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(410.0), Sense::hover());
                     let p = ui.painter();
                     let c = rect.center();
-                    let radius = 132.0_f32;
-                    p.circle_filled(
-                        c,
-                        radius - 6.0,
-                        Color32::from_rgba_unmultiplied(8, 12, 24, 178),
-                    );
+                    let outer_r = 196.0_f32;
+
+                    // Translucent frosted liquid-glass watch dial
+                    p.circle_filled(c, outer_r, Color32::from_rgba_unmultiplied(11, 16, 30, 222));
                     p.circle_stroke(
                         c,
-                        radius + 6.0,
-                        Stroke::new(
-                            1.2_f32,
-                            Color32::from_rgba_unmultiplied(
-                                accent2.r(),
-                                accent2.g(),
-                                accent2.b(),
-                                85,
-                            ),
-                        ),
+                        outer_r,
+                        Stroke::new(2.2, Color32::from_rgba_unmultiplied(255, 255, 255, 46)),
                     );
+                    Self::draw_ss_arc(
+                        p,
+                        c,
+                        outer_r,
+                        200.0,
+                        78.0,
+                        Stroke::new(2.4, Color32::from_rgba_unmultiplied(255, 255, 255, 168)),
+                        20,
+                    );
+                    Self::draw_ss_arc(
+                        p,
+                        c,
+                        outer_r,
+                        22.0,
+                        62.0,
+                        Stroke::new(1.6, Color32::from_rgba_unmultiplied(accent2.r(), accent2.g(), accent2.b(), 110)),
+                        16,
+                    );
+
+                    // 24h solar progress rim
+                    let arc_r = outer_r - 8.0;
                     p.circle_stroke(
                         c,
-                        radius,
-                        Stroke::new(
-                            2.6_f32,
-                            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 205),
-                        ),
+                        arc_r,
+                        Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
                     );
-                    p.text(
-                        c + Vec2::new(0.0, -18.0),
-                        Align2::CENTER_CENTER,
-                        &time_str,
-                        FontId::proportional(58.0),
-                        Color32::WHITE,
+                    Self::draw_ss_arc(
+                        p,
+                        c,
+                        arc_r,
+                        -90.0,
+                        (day_frac * 360.0).max(4.0),
+                        Stroke::new(3.2, accent),
+                        48,
                     );
-                    p.text(
-                        c + Vec2::new(0.0, 24.0),
-                        Align2::CENTER_CENTER,
-                        &self.cached_date_short,
-                        FontId::proportional(15.5),
-                        Color32::from_rgb(206, 220, 242),
+
+                    // 60 precision bezel ticks
+                    let tick_outer = outer_r - 15.0;
+                    for i in 0..60 {
+                        let a = (i as f32 * 6.0 - 90.0).to_radians();
+                        let is_cardinal = i % 15 == 0;
+                        let is_hour = i % 5 == 0;
+                        let len = if is_cardinal { 14.0 } else if is_hour { 9.5 } else { 4.5 };
+                        let sw = if is_cardinal { 2.8 } else if is_hour { 1.8 } else { 1.0 };
+                        let col = if is_cardinal {
+                            accent
+                        } else if is_hour {
+                            Color32::from_rgba_unmultiplied(235, 245, 255, 210)
+                        } else {
+                            Color32::from_rgba_unmultiplied(185, 204, 232, 85)
+                        };
+                        p.line_segment(
+                            [
+                                Pos2::new(c.x + a.cos() * (tick_outer - len), c.y + a.sin() * (tick_outer - len)),
+                                Pos2::new(c.x + a.cos() * tick_outer, c.y + a.sin() * tick_outer),
+                            ],
+                            Stroke::new(sw, col),
+                        );
+                    }
+
+                    // Concentric astrolabe rings
+                    p.circle_stroke(c, outer_r * 0.64, Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28)));
+                    p.circle_stroke(c, outer_r * 0.34, Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 60)));
+
+                    // Left (Weather) & Right (Date) sub-dials
+                    let sub_r = outer_r * 0.255;
+                    let sub_x = outer_r * 0.44;
+                    let left_sub = Pos2::new(c.x - sub_x, c.y + 4.0);
+                    let right_sub = Pos2::new(c.x + sub_x, c.y + 4.0);
+                    for sc in [left_sub, right_sub] {
+                        p.circle_filled(sc, sub_r, Color32::from_rgba_unmultiplied(14, 20, 36, 185));
+                        p.circle_stroke(sc, sub_r, Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 50)));
+                        Self::draw_ss_arc(
+                            p,
+                            sc,
+                            sub_r,
+                            205.0,
+                            70.0,
+                            Stroke::new(1.4, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 140)),
+                            12,
+                        );
+                    }
+                    Self::draw_ss_weather_icon(p, left_sub + Vec2::new(0.0, -sub_r * 0.38), sub_r * 0.28, accent);
+                    p.text(left_sub + Vec2::new(0.0, 4.0), Align2::CENTER_CENTER, &temp_str, FontId::proportional(15.0), Color32::WHITE);
+                    p.text(left_sub + Vec2::new(0.0, 20.0), Align2::CENTER_CENTER, &cond_str, FontId::proportional(9.5), Color32::from_rgba_unmultiplied(195, 212, 238, 205));
+
+                    // Crescent moon inside right sub-dial
+                    let moon_c = right_sub + Vec2::new(0.0, -sub_r * 0.36);
+                    p.circle_filled(moon_c, sub_r * 0.20, Color32::from_rgba_unmultiplied(226, 238, 255, 235));
+                    p.circle_filled(moon_c + Vec2::new(sub_r * 0.08, -sub_r * 0.03), sub_r * 0.17, Color32::from_rgba_unmultiplied(14, 20, 36, 255));
+                    p.text(right_sub + Vec2::new(0.0, 4.0), Align2::CENTER_CENTER, &date_short_upper, FontId::proportional(11.0), Color32::WHITE);
+                    p.text(right_sub + Vec2::new(0.0, 19.0), Align2::CENTER_CENTER, &city_upper, FontId::proportional(8.5), accent);
+
+                    // Bottom digital capsule readout
+                    let cap = Rect::from_center_size(c + Vec2::new(0.0, outer_r * 0.56), Vec2::new(118.0, 28.0));
+                    p.rect_filled(cap, CornerRadius::same(14), Color32::from_rgba_unmultiplied(8, 12, 24, 215));
+                    p.rect_stroke(cap, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)), egui::StrokeKind::Inside);
+                    p.text(cap.center(), Align2::CENTER_CENTER, &time_str, FontId::proportional(15.5), Color32::from_rgb(240, 248, 255));
+
+                    // Precision hands (Hour, Minute, Second)
+                    let h_ang = (((hour % 12) as f32 + min as f32 / 60.0) * 30.0 - 90.0).to_radians();
+                    let m_ang = ((min as f32 + sec as f32 / 60.0) * 6.0 - 90.0).to_radians();
+                    let s_ang = (sec as f32 * 6.0 - 90.0).to_radians();
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x - h_ang.cos() * 12.0, c.y - h_ang.sin() * 12.0),
+                            Pos2::new(c.x + h_ang.cos() * outer_r * 0.48, c.y + h_ang.sin() * outer_r * 0.48),
+                        ],
+                        Stroke::new(5.0, Color32::from_rgba_unmultiplied(245, 250, 255, 240)),
                     );
-                    if !w_line.is_empty() {
+                    p.line_segment(
+                        [
+                            Pos2::new(c.x - m_ang.cos() * 14.0, c.y - m_ang.sin() * 14.0),
+                            Pos2::new(c.x + m_ang.cos() * outer_r * 0.72, c.y + m_ang.sin() * outer_r * 0.72),
+                        ],
+                        Stroke::new(3.2, Color32::WHITE),
+                    );
+                    let s_tip = Pos2::new(c.x + s_ang.cos() * outer_r * 0.80, c.y + s_ang.sin() * outer_r * 0.80);
+                    p.line_segment([c, s_tip], Stroke::new(4.6, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 82)));
+                    p.line_segment(
+                        [Pos2::new(c.x - s_ang.cos() * 20.0, c.y - s_ang.sin() * 20.0), s_tip],
+                        Stroke::new(1.8, accent),
+                    );
+                    p.circle_filled(s_tip, 3.2, accent);
+                    p.circle_filled(c, 6.5, accent);
+                    p.circle_filled(c, 3.0, Color32::from_rgb(10, 14, 26));
+                }
+
+                ScreensaverStyle::FlipClock => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(560.0, 286.0), Sense::hover());
+                    let p = ui.painter();
+                    let top_y = rect.top() + 8.0;
+                    let draw_flip_card = |r: Rect, txt: &str, font_sz: f32| {
+                        p.rect_filled(r, CornerRadius::same(22), Color32::from_rgba_unmultiplied(20, 27, 45, 228));
+                        let bot = Rect::from_min_max(Pos2::new(r.left(), r.center().y), r.max);
+                        p.rect_filled(bot, CornerRadius::same(22), Color32::from_rgba_unmultiplied(8, 12, 22, 120));
+                        p.rect_stroke(r, CornerRadius::same(22), Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 255, 255, 86)), egui::StrokeKind::Inside);
+                        p.text(r.center(), Align2::CENTER_CENTER, txt, FontId::proportional(font_sz), Color32::from_rgb(246, 250, 255));
+                        // Center hinge seam + metallic pins
+                        p.line_segment([Pos2::new(r.left(), r.center().y), Pos2::new(r.right(), r.center().y)], Stroke::new(2.6, Color32::from_rgba_unmultiplied(0, 0, 0, 195)));
+                        p.line_segment([Pos2::new(r.left(), r.center().y + 1.6), Pos2::new(r.right(), r.center().y + 1.6)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 42)));
+                        p.rect_filled(Rect::from_min_size(Pos2::new(r.left() + 3.0, r.center().y - 7.0), Vec2::new(5.5, 14.0)), CornerRadius::same(2), Color32::from_rgba_unmultiplied(195, 212, 236, 155));
+                        p.rect_filled(Rect::from_min_size(Pos2::new(r.right() - 8.5, r.center().y - 7.0), Vec2::new(5.5, 14.0)), CornerRadius::same(2), Color32::from_rgba_unmultiplied(195, 212, 236, 155));
+                    };
+
+                    let h_rect = Rect::from_min_size(Pos2::new(rect.left() + 14.0, top_y), Vec2::new(178.0, 194.0));
+                    let m_rect = Rect::from_min_size(Pos2::new(h_rect.right() + 42.0, top_y), Vec2::new(178.0, 194.0));
+                    let s_rect = Rect::from_min_size(Pos2::new(m_rect.right() + 18.0, top_y + 86.0), Vec2::new(94.0, 108.0));
+
+                    draw_flip_card(h_rect, &hh, 112.0);
+                    let dot_a: u8 = if sec % 2 == 0 { 242 } else { 108 };
+                    let dot_col = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), dot_a);
+                    let colon_x = (h_rect.right() + m_rect.left()) * 0.5;
+                    p.circle_filled(Pos2::new(colon_x, h_rect.center().y - 18.0), 6.5, dot_col);
+                    p.circle_filled(Pos2::new(colon_x, h_rect.center().y + 18.0), 6.5, dot_col);
+                    draw_flip_card(m_rect, &mm, 112.0);
+                    if !self.config.clock_24h {
                         p.text(
-                            c + Vec2::new(0.0, 50.0),
+                            Pos2::new(s_rect.center().x, s_rect.top() - 16.0),
                             Align2::CENTER_CENTER,
-                            &w_line,
-                            FontId::proportional(14.5),
+                            if hour >= 12 { "PM" } else { "AM" },
+                            FontId::proportional(13.0),
                             accent,
                         );
                     }
+                    draw_flip_card(s_rect, &ss, 52.0);
+
+                    // Bottom frosted weather/date ribbon + day progress line
+                    let rib = Rect::from_center_size(Pos2::new(rect.center().x, rect.bottom() - 28.0), Vec2::new(470.0, 48.0));
+                    p.rect_filled(rib, CornerRadius::same(22), Color32::from_rgba_unmultiplied(10, 15, 28, 202));
+                    p.rect_stroke(rib, CornerRadius::same(22), Stroke::new(1.2, Color32::from_rgba_unmultiplied(255, 255, 255, 48)), egui::StrokeKind::Inside);
+                    let rib_txt = format!("{}  •  {}  •  {} {}", date_short_upper, city_upper, temp_str, cond_str.to_uppercase());
+                    p.text(rib.center() + Vec2::new(0.0, -6.0), Align2::CENTER_CENTER, rib_txt, FontId::proportional(13.5), Color32::from_rgb(232, 242, 255));
+                    let bar_bg = Rect::from_center_size(rib.center() + Vec2::new(0.0, 12.0), Vec2::new(340.0, 3.0));
+                    p.rect_filled(bar_bg, CornerRadius::same(2), Color32::from_rgba_unmultiplied(255, 255, 255, 30));
+                    let bar_fg = Rect::from_min_size(bar_bg.min, Vec2::new((bar_bg.width() * day_frac).max(6.0), 3.0));
+                    p.rect_filled(bar_fg, CornerRadius::same(2), accent);
+                }
+
+                ScreensaverStyle::Orrery => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(560.0, 440.0), Sense::hover());
+                    let p = ui.painter();
+                    let c = rect.center();
+
+                    let orbits: [(f32, f32, f32, f32, f32, Color32); 4] = [
+                        (132.0, 108.0, -14.0_f32.to_radians(), (sec as f32 / 60.0) * std::f32::consts::TAU, 5.5, accent),
+                        (174.0, 134.0, 18.0_f32.to_radians(), ((min as f32 + sec as f32 / 60.0) / 60.0) * std::f32::consts::TAU + 1.1, 7.0, Color32::from_rgb(190, 224, 255)),
+                        (218.0, 162.0, -9.0_f32.to_radians(), (total_secs / 43200.0) * std::f32::consts::TAU + 2.6, 8.2, accent2),
+                        (258.0, 186.0, 6.0_f32.to_radians(), (total_secs / 86400.0) * std::f32::consts::TAU + 4.4, 6.4, Color32::from_rgb(125, 211, 252)),
+                    ];
+                    for (rx, ry, tilt, ang, pr, col) in orbits {
+                        let ct = tilt.cos();
+                        let st = tilt.sin();
+                        let rot = |x: f32, y: f32| Pos2::new(c.x + x * ct - y * st, c.y + x * st + y * ct);
+                        let mut pts = Vec::with_capacity(65);
+                        for i in 0..=64 {
+                            let a = (i as f32) * std::f32::consts::TAU / 64.0;
+                            pts.push(rot(a.cos() * rx, a.sin() * ry));
+                        }
+                        p.add(egui::Shape::line(pts, Stroke::new(1.25, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 72))));
+                        for t in 1..=8 {
+                            let ta = ang - t as f32 * 0.085;
+                            let tp = rot(ta.cos() * rx, ta.sin() * ry);
+                            let alpha = ((0.45 * (1.0 - t as f32 / 9.0)).max(0.04) * 255.0) as u8;
+                            p.circle_filled(tp, pr * (1.0 - t as f32 * 0.09), Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha));
+                        }
+                        let pp = rot(ang.cos() * rx, ang.sin() * ry);
+                        p.circle_filled(pp, pr * 2.4, Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 76));
+                        p.circle_filled(pp, pr, col);
+                        p.circle_filled(pp + Vec2::new(-pr * 0.22, -pr * 0.22), pr * 0.42, Color32::from_rgba_unmultiplied(255, 255, 255, 224));
+                    }
+
+                    // Central liquid-glass time core
+                    let core_r = 96.0_f32;
+                    p.circle_filled(c, core_r, Color32::from_rgba_unmultiplied(13, 19, 36, 232));
+                    p.circle_stroke(c, core_r, Stroke::new(1.8, Color32::from_rgba_unmultiplied(255, 255, 255, 58)));
+                    Self::draw_ss_arc(p, c, core_r, 205.0, 72.0, Stroke::new(2.2, Color32::from_rgba_unmultiplied(255, 255, 255, 175)), 18);
+                    Self::draw_ss_arc(p, c, core_r - 7.0, -90.0, ((sec as f32 / 60.0) * 360.0).max(3.0), Stroke::new(2.6, accent), 36);
+                    p.text(c + Vec2::new(0.0, -8.0), Align2::CENTER_CENTER, format!("{hh}:{mm}"), FontId::proportional(46.0), Color32::WHITE);
+                    p.text(c + Vec2::new(0.0, 26.0), Align2::CENTER_CENTER, &ss, FontId::proportional(14.5), accent);
+
+                    // Top & Bottom telemetry badges
+                    let top_pill = Rect::from_center_size(Pos2::new(c.x, rect.top() + 24.0), Vec2::new(160.0, 28.0));
+                    p.rect_filled(top_pill, CornerRadius::same(14), Color32::from_rgba_unmultiplied(10, 14, 28, 200));
+                    p.rect_stroke(top_pill, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 48)), egui::StrokeKind::Inside);
+                    p.text(top_pill.center(), Align2::CENTER_CENTER, &date_short_upper, FontId::proportional(12.5), Color32::from_rgb(230, 240, 255));
+
+                    let bot_txt = format!("{}  ·  {} {}", city_upper, temp_str, cond_str.to_uppercase());
+                    let bot_pill = Rect::from_center_size(Pos2::new(c.x, rect.bottom() - 24.0), Vec2::new(290.0, 28.0));
+                    p.rect_filled(bot_pill, CornerRadius::same(14), Color32::from_rgba_unmultiplied(10, 14, 28, 200));
+                    p.rect_stroke(bot_pill, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 120)), egui::StrokeKind::Inside);
+                    p.text(bot_pill.center(), Align2::CENTER_CENTER, bot_txt, FontId::proportional(12.5), accent);
+                }
+
+                ScreensaverStyle::TelemetryHud => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(780.0, 288.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(rect, CornerRadius::same(22), Color32::from_rgba_unmultiplied(8, 13, 24, 208));
+
+                    // Corner bracket reticles
+                    let pad = 10.0_f32;
+                    let arm = 24.0_f32;
+                    let br = Stroke::new(2.4, accent);
+                    let l = rect.left() + pad;
+                    let r = rect.right() - pad;
+                    let t = rect.top() + pad;
+                    let b = rect.bottom() - pad;
+                    p.line_segment([Pos2::new(l, t + arm), Pos2::new(l, t)], br);
+                    p.line_segment([Pos2::new(l, t), Pos2::new(l + arm, t)], br);
+                    p.line_segment([Pos2::new(r - arm, t), Pos2::new(r, t)], br);
+                    p.line_segment([Pos2::new(r, t), Pos2::new(r, t + arm)], br);
+                    p.line_segment([Pos2::new(l, b - arm), Pos2::new(l, b)], br);
+                    p.line_segment([Pos2::new(l, b), Pos2::new(l + arm, b)], br);
+                    p.line_segment([Pos2::new(r - arm, b), Pos2::new(r, b)], br);
+                    p.line_segment([Pos2::new(r, b), Pos2::new(r, b - arm)], br);
+
+                    // Wing dividers
+                    let div_l = rect.left() + rect.width() * 0.27;
+                    let div_r = rect.left() + rect.width() * 0.73;
+                    let div_s = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+                    p.line_segment([Pos2::new(div_l, rect.top() + 34.0), Pos2::new(div_l, rect.bottom() - 34.0)], div_s);
+                    p.line_segment([Pos2::new(div_r, rect.top() + 34.0), Pos2::new(div_r, rect.bottom() - 34.0)], div_s);
+
+                    // Left Wing: Circular Weather / Compass Gauge
+                    let lc = Pos2::new((rect.left() + div_l) * 0.5, rect.center().y);
+                    let gr = 72.0_f32;
+                    for i in 0..36 {
+                        let a = (i as f32 * 10.0).to_radians();
+                        let maj = i % 9 == 0;
+                        let len = if maj { 8.0 } else { 4.0 };
+                        p.line_segment(
+                            [Pos2::new(lc.x + a.cos() * (gr - len), lc.y + a.sin() * (gr - len)), Pos2::new(lc.x + a.cos() * gr, lc.y + a.sin() * gr)],
+                            Stroke::new(if maj { 2.0 } else { 1.0 }, if maj { accent } else { Color32::from_rgba_unmultiplied(200, 220, 248, 70) }),
+                        );
+                    }
+                    let t_frac = ((temp_val as f32 + 10.0) / 50.0).clamp(0.08, 1.0);
+                    Self::draw_ss_arc(p, lc, gr - 12.0, 150.0, 240.0, Stroke::new(3.5, Color32::from_rgba_unmultiplied(255, 255, 255, 24)), 28);
+                    Self::draw_ss_arc(p, lc, gr - 12.0, 150.0, 240.0 * t_frac, Stroke::new(3.5, accent), 24);
+                    Self::draw_ss_weather_icon(p, lc + Vec2::new(0.0, -28.0), 11.0, accent);
+                    p.text(lc + Vec2::new(0.0, 0.0), Align2::CENTER_CENTER, &temp_str, FontId::proportional(23.0), Color32::WHITE);
+                    p.text(lc + Vec2::new(0.0, 20.0), Align2::CENTER_CENTER, &city_upper, FontId::proportional(10.0), accent);
+                    p.text(lc + Vec2::new(0.0, 33.0), Align2::CENTER_CENTER, cond_str.to_uppercase(), FontId::proportional(8.8), Color32::from_rgba_unmultiplied(190, 208, 232, 185));
+
+                    // Center Column: Clock + 30-segment Seconds Bar + Date
+                    let cc = rect.center();
+                    p.text(cc + Vec2::new(0.0, -64.0), Align2::CENTER_CENTER, "ASTRYX TELEMETRY", FontId::proportional(10.5), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215));
+                    p.text(cc + Vec2::new(0.0, -14.0), Align2::CENTER_CENTER, &time_str, FontId::proportional(60.0), Color32::WHITE);
+                    let segs = 30usize;
+                    let bar_w = 270.0_f32;
+                    let gap = 3.0_f32;
+                    let seg_w = (bar_w - gap * (segs - 1) as f32) / segs as f32;
+                    let lit = ((sec as f32 / 59.0) * segs as f32).round() as usize;
+                    let bx0 = cc.x - bar_w * 0.5;
+                    let by0 = cc.y + 30.0;
+                    for i in 0..segs {
+                        let sr = Rect::from_min_size(Pos2::new(bx0 + i as f32 * (seg_w + gap), by0), Vec2::new(seg_w, 8.0));
+                        p.rect_filled(sr, CornerRadius::same(2), if i < lit { accent } else { Color32::from_rgba_unmultiplied(255, 255, 255, 28) });
+                    }
+                    p.text(cc + Vec2::new(0.0, 58.0), Align2::CENTER_CENTER, format!("{}  {}", date_short_upper, now.year()), FontId::proportional(14.0), Color32::from_rgb(216, 230, 248));
+
+                    // Right Wing: Solar Day-Progress Horizon Curve + Micro Telemetry
+                    let rc = Pos2::new((div_r + rect.right()) * 0.5, rect.center().y);
+                    let arc_box = Rect::from_center_size(rc + Vec2::new(0.0, -24.0), Vec2::new(152.0, 82.0));
+                    Self::draw_ss_horizon_arc(p, arc_box, day_frac, accent, accent2);
+                    p.text(rc + Vec2::new(0.0, 26.0), Align2::CENTER_CENTER, format!("{day_pct}% DAY"), FontId::proportional(15.0), Color32::WHITE);
+                    let net_lbl = if self.status.is_connected { self.status.network_type.to_uppercase() } else { "OFFLINE".to_string() };
+                    let vpn_lbl = if self.status.is_vpn_active { "VPN" } else { "DIRECT" };
+                    let hz_lbl = format!("{}HZ", self.display_hz.round() as u32);
+                    p.text(rc + Vec2::new(0.0, 48.0), Align2::CENTER_CENTER, format!("{net_lbl} · {vpn_lbl} · {hz_lbl}"), FontId::proportional(9.5), accent);
+                }
+
+                ScreensaverStyle::GlassBento => {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(680.0, 368.0), Sense::hover());
+                    let p = ui.painter();
+                    let gap = 14.0_f32;
+                    let top_h = (rect.height() - gap) * 0.52;
+                    let bot_h = rect.height() - gap - top_h;
+                    let top_l_w = (rect.width() - gap) * 0.596;
+                    let bot_l_w = (rect.width() - gap) * 0.452;
+
+                    let t1 = Rect::from_min_size(rect.min, Vec2::new(top_l_w, top_h));
+                    let t2 = Rect::from_min_size(Pos2::new(t1.right() + gap, rect.top()), Vec2::new(rect.width() - gap - top_l_w, top_h));
+                    let t3 = Rect::from_min_size(Pos2::new(rect.left(), t1.bottom() + gap), Vec2::new(bot_l_w, bot_h));
+                    let t4 = Rect::from_min_size(Pos2::new(t3.right() + gap, t1.bottom() + gap), Vec2::new(rect.width() - gap - bot_l_w, bot_h));
+
+                    let draw_bento_card = |r: Rect, rim_col: Color32| {
+                        p.rect_filled(r, CornerRadius::same(24), Color32::from_rgba_unmultiplied(15, 21, 38, 212));
+                        p.rect_stroke(r, CornerRadius::same(24), Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 255, 255, 76)), egui::StrokeKind::Inside);
+                        p.line_segment(
+                            [Pos2::new(r.left() + 24.0, r.top() + 1.0), Pos2::new(r.right() - 24.0, r.top() + 1.0)],
+                            Stroke::new(1.2, Color32::from_rgba_unmultiplied(rim_col.r(), rim_col.g(), rim_col.b(), 120)),
+                        );
+                    };
+
+                    // Tile 1: Hero Oversized Clock + Date
+                    draw_bento_card(t1, accent);
+                    p.text(Pos2::new(t1.left() + 24.0, t1.top() + 62.0), Align2::LEFT_CENTER, format!("{hh}:{mm}"), FontId::proportional(74.0), Color32::WHITE);
+                    p.text(Pos2::new(t1.left() + 236.0, t1.top() + 74.0), Align2::LEFT_CENTER, format!(":{ss}"), FontId::proportional(26.0), accent);
+                    p.text(Pos2::new(t1.left() + 24.0, t1.bottom() - 28.0), Align2::LEFT_CENTER, now.format("%A, %d %B").to_string(), FontId::proportional(17.0), Color32::from_rgba_unmultiplied(214, 228, 248, 220));
+
+                    // Tile 2: Weather Card
+                    draw_bento_card(t2, accent2);
+                    Self::draw_ss_weather_icon(p, Pos2::new(t2.left() + 44.0, t2.top() + 46.0), 22.0, accent);
+                    p.text(Pos2::new(t2.right() - 22.0, t2.top() + 48.0), Align2::RIGHT_CENTER, &temp_str, FontId::proportional(40.0), Color32::WHITE);
+                    p.text(Pos2::new(t2.left() + 22.0, t2.bottom() - 48.0), Align2::LEFT_CENTER, &cond_str, FontId::proportional(16.0), Color32::from_rgb(236, 244, 255));
+                    p.text(Pos2::new(t2.left() + 22.0, t2.bottom() - 24.0), Align2::LEFT_CENTER, &self.config.weather_city, FontId::proportional(13.0), accent);
+
+                    // Tile 3: Live Current-Month Mini Calendar
+                    draw_bento_card(t3, accent);
+                    let year = now.year();
+                    let month = now.month();
+                    let today = now.day();
+                    let first_day = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or_else(|| now.date_naive());
+                    let next_month_first = if month == 12 {
+                        NaiveDate::from_ymd_opt(year + 1, 1, 1)
+                    } else {
+                        NaiveDate::from_ymd_opt(year, month + 1, 1)
+                    }
+                    .unwrap_or(first_day);
+                    let total_days = next_month_first.signed_duration_since(first_day).num_days().clamp(28, 31) as u32;
+                    let start_dow = first_day.weekday().num_days_from_monday();
+
+                    p.text(Pos2::new(t3.left() + 18.0, t3.top() + 20.0), Align2::LEFT_CENTER, now.format("%B %Y").to_string().to_uppercase(), FontId::proportional(10.5), accent);
+                    let col_w = (t3.width() - 32.0) / 7.0;
+                    for (ci, h) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
+                        p.text(
+                            Pos2::new(t3.left() + 16.0 + (ci as f32 + 0.5) * col_w, t3.top() + 38.0),
+                            Align2::CENTER_CENTER,
+                            *h,
+                            FontId::proportional(9.5),
+                            Color32::from_rgba_unmultiplied(172, 192, 222, 170),
+                        );
+                    }
+                    let rows_cnt = ((start_dow + total_days + 6) / 7).min(6);
+                    let row_h = (t3.height() - 56.0) / rows_cnt.max(1) as f32;
+                    for r in 0..rows_cnt {
+                        for col in 0..7u32 {
+                            let idx = r * 7 + col;
+                            if idx >= start_dow {
+                                let d = idx - start_dow + 1;
+                                if d <= total_days {
+                                    let cell_c = Pos2::new(
+                                        t3.left() + 16.0 + (col as f32 + 0.5) * col_w,
+                                        t3.top() + 50.0 + (r as f32 + 0.5) * row_h,
+                                    );
+                                    let is_today = d == today;
+                                    if is_today {
+                                        p.circle_filled(cell_c, 8.5, accent);
+                                    }
+                                    p.text(
+                                        cell_c,
+                                        Align2::CENTER_CENTER,
+                                        d.to_string(),
+                                        FontId::proportional(9.5),
+                                        if is_today { Color32::from_rgb(8, 12, 24) } else { Color32::from_rgba_unmultiplied(224, 236, 252, 210) },
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Tile 4: Daylight / Solar Horizon Arc
+                    draw_bento_card(t4, accent2);
+                    p.text(Pos2::new(t4.left() + 20.0, t4.top() + 22.0), Align2::LEFT_CENTER, format!("DAYLIGHT · {day_pct}%"), FontId::proportional(11.0), accent);
+                    p.text(
+                        Pos2::new(t4.right() - 20.0, t4.top() + 22.0),
+                        Align2::RIGHT_CENTER,
+                        if (6..=18).contains(&hour) { "DAY CYCLE" } else { "NIGHT CYCLE" },
+                        FontId::proportional(10.0),
+                        Color32::from_rgba_unmultiplied(195, 212, 238, 180),
+                    );
+                    let solar_rect = Rect::from_min_max(Pos2::new(t4.left() + 18.0, t4.top() + 36.0), Pos2::new(t4.right() - 18.0, t4.bottom() - 32.0));
+                    Self::draw_ss_horizon_arc(p, solar_rect, day_frac, accent, accent2);
+                    p.text(Pos2::new(t4.left() + 20.0, t4.bottom() - 18.0), Align2::LEFT_CENTER, "00:00", FontId::proportional(10.0), Color32::from_rgba_unmultiplied(180, 198, 224, 165));
+                    p.text(Pos2::new(t4.center().x, t4.bottom() - 18.0), Align2::CENTER_CENTER, "12:00", FontId::proportional(10.0), Color32::from_rgba_unmultiplied(180, 198, 224, 165));
+                    p.text(Pos2::new(t4.right() - 20.0, t4.bottom() - 18.0), Align2::RIGHT_CENTER, "24:00", FontId::proportional(10.0), Color32::from_rgba_unmultiplied(180, 198, 224, 165));
                 }
             });
     }

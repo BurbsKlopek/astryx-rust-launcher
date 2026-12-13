@@ -246,31 +246,47 @@ pub enum FocusAnimStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ScreensaverStyle {
     #[default]
-    Classic,
-    GlassCard,
-    MinimalClock,
-    EditorialSplit,
-    NeonRing,
+    #[serde(alias = "Classic")]
+    Astrolabe,
+    #[serde(alias = "GlassCard")]
+    FlipClock,
+    #[serde(alias = "MinimalClock")]
+    Orrery,
+    #[serde(alias = "EditorialSplit")]
+    TelemetryHud,
+    #[serde(alias = "NeonRing")]
+    GlassBento,
 }
 
 impl ScreensaverStyle {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Classic => "Classic Bold",
-            Self::GlassCard => "Frosted Glass",
-            Self::MinimalClock => "Minimal Time",
-            Self::EditorialSplit => "Editorial Split",
-            Self::NeonRing => "Neon Dial",
+            Self::Astrolabe => "Astrolabe Chronometer",
+            Self::FlipClock => "Split-Flap Flip Clock",
+            Self::Orrery => "Celestial Orrery",
+            Self::TelemetryHud => "Telemetry HUD",
+            Self::GlassBento => "Liquid Glass Bento",
         }
     }
 
     pub fn next(self) -> Self {
         match self {
-            Self::Classic => Self::GlassCard,
-            Self::GlassCard => Self::MinimalClock,
-            Self::MinimalClock => Self::EditorialSplit,
-            Self::EditorialSplit => Self::NeonRing,
-            Self::NeonRing => Self::Classic,
+            Self::Astrolabe => Self::FlipClock,
+            Self::FlipClock => Self::Orrery,
+            Self::Orrery => Self::TelemetryHud,
+            Self::TelemetryHud => Self::GlassBento,
+            Self::GlassBento => Self::Astrolabe,
+        }
+    }
+
+    pub fn from_name_or_legacy(raw: &str) -> Self {
+        match raw.trim() {
+            "Astrolabe" | "Classic" => Self::Astrolabe,
+            "FlipClock" | "GlassCard" => Self::FlipClock,
+            "Orrery" | "MinimalClock" => Self::Orrery,
+            "TelemetryHud" | "EditorialSplit" => Self::TelemetryHud,
+            "GlassBento" | "NeonRing" => Self::GlassBento,
+            _ => Self::Astrolabe,
         }
     }
 }
@@ -475,7 +491,7 @@ impl Default for LauncherConfig {
             weather_lat: default_lat(),
             weather_lon: default_lon(),
             ambient_timeout_secs: default_ambient(),
-            screensaver_style: ScreensaverStyle::Classic,
+            screensaver_style: ScreensaverStyle::Astrolabe,
             auto_clear_ram_on_home: false,
             show_now_playing: true,
             web_companion_enabled: true,
