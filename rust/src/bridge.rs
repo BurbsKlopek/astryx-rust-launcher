@@ -12,6 +12,8 @@ pub struct TvAppInfo {
     pub is_leanback: bool,
     pub is_system_app: bool,
     pub version_name: String,
+    #[serde(default)]
+    pub last_update_time: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

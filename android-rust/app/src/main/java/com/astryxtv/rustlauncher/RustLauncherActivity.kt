@@ -574,8 +574,8 @@ class RustLauncherActivity : NativeActivity() {
 
     fun rustGetInstalledApps(): String {
         val pm = packageManager
-        val versionMap = try {
-            pm.getInstalledPackages(0).associate { it.packageName to (it.versionName ?: "") }
+        val pkgInfoMap = try {
+            pm.getInstalledPackages(0).associate { it.packageName to ((it.versionName ?: "") to it.lastUpdateTime) }
         } catch (_: Throwable) {
             emptyMap()
         }
@@ -600,7 +600,7 @@ class RustLauncherActivity : NativeActivity() {
                 }
                 val flags = ai.applicationInfo?.flags ?: 0
                 val isSystem = (flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                val versionName = versionMap[pkg] ?: ""
+                val (versionName, lastUpdateTime) = pkgInfoMap[pkg] ?: ("" to 0L)
 
                 val obj = JSONObject()
                 obj.put("packageName", pkg)
@@ -609,6 +609,7 @@ class RustLauncherActivity : NativeActivity() {
                 obj.put("isLeanback", isLeanback)
                 obj.put("isSystemApp", isSystem)
                 obj.put("versionName", versionName)
+                obj.put("lastUpdateTime", lastUpdateTime)
                 seen[pkg] = obj
             }
         }
@@ -624,9 +625,9 @@ class RustLauncherActivity : NativeActivity() {
     private fun loadHighestResAppDrawable(pkg: String, targetSize: Int): Drawable? {
         val pm = packageManager
         val reqDensity = if (targetSize <= 192) {
-            android.util.DisplayMetrics.DENSITY_XHIGH
-        } else {
             android.util.DisplayMetrics.DENSITY_XXHIGH
+        } else {
+            android.util.DisplayMetrics.DENSITY_XXXHIGH
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             try {

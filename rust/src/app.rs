@@ -41,7 +41,7 @@ fn sanitize_line(s: &str, max_chars: usize) -> String {
 
 enum BgMsg {
     AppsLoaded(Vec<TvAppInfo>),
-    IconDone(String, Option<ColorImage>),
+    IconDone(u64, String, Option<ColorImage>),
     StatusLoaded(TvSystemStatus, bool, bool), // (status, is_home, is_music_active)
     WeatherLoaded(WeatherData),
     CityGeocoded(String, f64, f64),
@@ -134,6 +134,7 @@ pub struct AstryxTvApp {
     // Textures
     icon_textures: HashMap<String, TextureHandle>,
     icon_loading: HashSet<String>,
+    icon_cache_gen: u64,
     wallpaper_tex: Option<(WeatherScene, u8, TextureHandle)>,
     wallpaper_loading: Option<(WeatherScene, u8)>,
     wallpaper_in_flight: bool,
@@ -310,6 +311,7 @@ impl AstryxTvApp {
             use_fahrenheit: false,
             icon_textures: HashMap::new(),
             icon_loading: HashSet::new(),
+            icon_cache_gen: 1,
             wallpaper_tex: None,
             wallpaper_loading: None,
             wallpaper_in_flight: false,
@@ -642,6 +644,7 @@ impl AstryxTvApp {
     }
 
     fn force_refresh_all(&mut self, ctx: &egui::Context) {
+        self.invalidate_icon_cache();
         self.spawn_load_apps(ctx.clone());
         self.spawn_load_status(ctx.clone());
         self.spawn_load_weather(ctx.clone());
@@ -894,6 +897,12 @@ impl AstryxTvApp {
         }
     }
 
+    fn invalidate_icon_cache(&mut self) {
+        self.icon_cache_gen = self.icon_cache_gen.wrapping_add(1);
+        self.icon_textures.clear();
+        self.icon_loading.clear();
+    }
+
     fn trim_memory_caches(&mut self, level: i32) {
         // TRIM_MEMORY_UI_HIDDEN (20) / severe running trim (10/15) / background (40+)
         if level >= 20 || level == 10 || level == 15 {
@@ -901,8 +910,7 @@ impl AstryxTvApp {
             self.wallpaper_loading = None;
         }
         if level >= 40 || level == 10 || level == 15 {
-            self.icon_textures.clear();
-            self.icon_loading.clear();
+            self.invalidate_icon_cache();
         } else if level >= 20 && self.icon_textures.len() > 10 {
             let keep: HashSet<&str> = self
                 .cached_visible
@@ -932,9 +940,10 @@ impl AstryxTvApp {
         let pkg_owned = pkg.to_string();
         let ctx_clone = ctx.clone();
         let icon_px = self.icon_pixel_size();
+        let gen = self.icon_cache_gen;
         std::thread::spawn(move || {
             let img = bridge::get_app_icon_circular(&pkg_owned, icon_px);
-            let _ = tx.send(BgMsg::IconDone(pkg_owned, img));
+            let _ = tx.send(BgMsg::IconDone(gen, pkg_owned, img));
             ctx_clone.request_repaint();
         });
     }
@@ -943,6 +952,24 @@ impl AstryxTvApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 BgMsg::AppsLoaded(apps) => {
+                    let prev_times: HashMap<String, u64> = self
+                        .apps
+                        .iter()
+                        .map(|a| (a.package_name.clone(), a.last_update_time))
+                        .collect();
+                    let new_times: HashMap<&str, u64> = apps
+                        .iter()
+                        .map(|a| (a.package_name.as_str(), a.last_update_time))
+                        .collect();
+                    let keep_cached = |k: &String| match new_times.get(k.as_str()) {
+                        None => false,
+                        Some(&new_ts) => match prev_times.get(k.as_str()) {
+                            Some(&old_ts) => old_ts == new_ts,
+                            None => true,
+                        },
+                    };
+                    self.icon_textures.retain(|k, _| keep_cached(k));
+                    self.icon_loading.retain(keep_cached);
                     self.apps = apps;
                     if !self.apps.is_empty()
                         && !self.config.startup_app_pkg.is_empty()
@@ -979,16 +1006,20 @@ impl AstryxTvApp {
                         let tx = self.tx.clone();
                         let ctx_c = ctx.clone();
                         let icon_px = self.icon_pixel_size();
+                        let gen = self.icon_cache_gen;
                         std::thread::spawn(move || {
                             for pkg in pkgs {
                                 let img = bridge::get_app_icon_circular(&pkg, icon_px);
-                                let _ = tx.send(BgMsg::IconDone(pkg, img));
+                                let _ = tx.send(BgMsg::IconDone(gen, pkg, img));
                                 ctx_c.request_repaint();
                             }
                         });
                     }
                 }
-                BgMsg::IconDone(pkg, img) => {
+                BgMsg::IconDone(gen, pkg, img) => {
+                    if gen != self.icon_cache_gen {
+                        continue;
+                    }
                     self.icon_loading.remove(&pkg);
                     if let Some(img) = img {
                         const MAX_ICON_CACHE: usize = 48;
@@ -7101,8 +7132,7 @@ impl AstryxTvApp {
                             ctx.options_mut(|o| {
                                 o.tessellation_options.bezier_tolerance = tol;
                             });
-                            self.icon_textures.clear();
-                            self.icon_loading.clear();
+                            self.invalidate_icon_cache();
                             self.wallpaper_tex = None;
                             self.wallpaper_loading = None;
                             self.save_config();
@@ -10929,6 +10959,7 @@ impl eframe::App for AstryxTvApp {
         // Instant refresh when any app is installed, updated, or uninstalled
         if bridge::take_packages_changed() {
             self.pending_apps_refresh = false;
+            self.invalidate_icon_cache();
             self.spawn_load_apps(ctx.clone());
         }
 
