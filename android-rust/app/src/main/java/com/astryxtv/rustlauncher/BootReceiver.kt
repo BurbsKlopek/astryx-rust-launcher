@@ -6,7 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 
 /**
- * Ensures Astryx Rust Launcher starts cleanly on TV cold-boot only when it is
+ * Ensures Manticore Rust Launcher starts cleanly on TV cold-boot only when it is
  * the user's configured default HOME launcher.
  */
 class BootReceiver : BroadcastReceiver() {

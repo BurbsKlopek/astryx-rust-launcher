@@ -161,7 +161,7 @@ impl AirPlayController {
         self.stop_flag = stop.clone();
 
         let clean_name: String = if device_name.trim().is_empty() {
-            "Astryx TV".to_string()
+            "Manticore TV".to_string()
         } else {
             sanitize_log_str(device_name.trim(), 48)
         };
@@ -290,7 +290,7 @@ fn run_airplay_video_server(
             return;
         }
     };
-    log::info!("Astryx AirPlay Video/Photo server listening on port {AIRPLAY_VIDEO_PORT}");
+    log::info!("Manticore AirPlay Video/Photo server listening on port {AIRPLAY_VIDEO_PORT}");
 
     let tracker = Arc::new(Mutex::new(ConnTracker::default()));
     while !stop.load(Ordering::SeqCst) {
@@ -779,7 +779,7 @@ fn run_raop_audio_server(
             return;
         }
     };
-    log::info!("Astryx AirPlay RAOP Audio server listening on port {AIRPLAY_AUDIO_PORT}");
+    log::info!("Manticore AirPlay RAOP Audio server listening on port {AIRPLAY_AUDIO_PORT}");
 
     let tracker = Arc::new(Mutex::new(ConnTracker::default()));
     let active_session = global_raop_session();
@@ -1268,7 +1268,7 @@ fn handle_raop_rtsp_conn(
                     &status
                         .lock()
                         .map(|g| g.device_name.clone())
-                        .unwrap_or_else(|_| "Astryx TV".to_string()),
+                        .unwrap_or_else(|_| "Manticore TV".to_string()),
                 );
                 let plist = format!(
                     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\

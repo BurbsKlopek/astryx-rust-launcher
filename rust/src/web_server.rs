@@ -518,7 +518,7 @@ impl WebCompanionController {
             };
             let _ = listener.set_nonblocking(true);
             log::info!(
-                "Astryx Phone Web Companion listening on {:?}",
+                "Manticore Phone Web Companion listening on {:?}",
                 listener.local_addr()
             );
             let tracker = Arc::new(Mutex::new(ConnTracker::default()));
@@ -589,7 +589,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
-<title>Astryx TV Companion</title>
+<title>Manticore TV Companion</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:radial-gradient(circle at 20% 10%,#122347,#070b14 60%);color:#f1f5f9;min-height:100vh;padding:20px 16px 40px}
@@ -608,7 +608,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <body>
 <div class="wrap">
   <div>
-    <h1>Astryx TV Companion</h1>
+    <h1>Manticore TV Companion</h1>
     <div class="sub">Local Wi-Fi Remote &amp; 4K Configurator</div>
   </div>
 
@@ -647,7 +647,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
       <button class="sec" onclick="post('/api/cast-stop','')">⏹ Stop Cast</button>
     </div>
     <div class="row">
-      <input id="apname" placeholder="AirPlay TV Name (e.g. Astryx TV)"/>
+      <input id="apname" placeholder="AirPlay TV Name (e.g. Manticore TV)"/>
       <button class="sec" onclick="post('/api/airplay-name',document.getElementById('apname').value)">Set AirPlay Name</button>
       <button class="sec" onclick="post('/api/airplay-toggle','')">Toggle AirPlay ON/OFF</button>
     </div>
@@ -1131,11 +1131,11 @@ fn handle_client(
                     );
                 } else {
                     let lbl = if title.is_empty() {
-                        "Astryx Web Cast".to_string()
+                        "Manticore Web Cast".to_string()
                     } else {
                         sanitize_log_str(&title, 64)
                     };
-                    if bridge::cast_play_video(&url, &lbl, "Astryx Cast", 0.0) {
+                    if bridge::cast_play_video(&url, &lbl, "Manticore Cast", 0.0) {
                         let _ = tx.try_send(WebCmd::CastVideoUrl(url, lbl));
                         ctx.request_repaint();
                         respond(&mut stream, "200 OK", "text/plain", b"Casting video to TV...");
@@ -1163,7 +1163,7 @@ fn handle_client(
                     Some(p) => {
                         cleanup_prefixed_files(cache_dir, "web_cast_photo", Some(&fname));
                         let path_s = p.to_string_lossy().to_string();
-                        if bridge::cast_show_photo(&path_s, "Astryx Cast") {
+                        if bridge::cast_show_photo(&path_s, "Manticore Cast") {
                             let _ = tx.try_send(WebCmd::CastPhotoUploaded(path_s));
                             ctx.request_repaint();
                             respond(&mut stream, "200 OK", "text/plain", b"Displaying photo on TV!");

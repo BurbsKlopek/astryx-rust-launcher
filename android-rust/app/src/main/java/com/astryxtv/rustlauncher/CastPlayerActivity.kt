@@ -39,7 +39,7 @@ import kotlin.math.roundToInt
 
 /**
  * Pure Android Framework fullscreen media & photo receiver activity
- * used by built-in AirPlay (Video/Photo) and Astryx Web Cast.
+ * used by built-in AirPlay (Video/Photo) and Manticore Web Cast.
  */
 class CastPlayerActivity : Activity() {
 

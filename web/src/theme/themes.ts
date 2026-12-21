@@ -106,22 +106,22 @@ export const ASTRYX_THEMES: Record<
   { label: string; description: string; theme: DefinedTheme }
 > = {
   gothic: {
-    label: 'Astryx Gothic',
+    label: 'Manticore Gothic',
     description: 'High-contrast obsidian surfaces & dramatic display type',
     theme: gothicTheme,
   },
   neutral: {
-    label: 'Astryx Neutral',
+    label: 'Manticore Neutral',
     description: 'Clean studio precision with balanced modern proportions',
     theme: neutralTheme,
   },
   y2k: {
-    label: 'Astryx Y2K',
+    label: 'Manticore Y2K',
     description: 'Chrome iridescence, crisp bevels & bold futuristic energy',
     theme: y2kTheme,
   },
   matcha: {
-    label: 'Astryx Matcha',
+    label: 'Manticore Matcha',
     description: 'Organic warmth with lush tinted contrast',
     theme: matchaTheme,
   },

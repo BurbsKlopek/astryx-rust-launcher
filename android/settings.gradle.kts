@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AstryxTVLauncher"
+rootProject.name = "ManticoreTVLauncher"
 include(":app")

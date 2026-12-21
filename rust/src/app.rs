@@ -808,7 +808,7 @@ impl AstryxTvApp {
             self.show_toast("Launching Android TV installer...");
         } else if res == "NEED_PERMISSION" {
             self.updater_state = UpdaterState::NeedPermission { release, apk_path };
-            self.show_toast("Enable 'Install unknown apps' for Astryx, then press Install");
+            self.show_toast("Enable 'Install unknown apps' for Manticore, then press Install");
         } else {
             let msg = res.strip_prefix("ERR:").unwrap_or(&res).to_string();
             self.updater_state = UpdaterState::Error(msg.clone());
@@ -4101,7 +4101,7 @@ impl AstryxTvApp {
                     Align2::RIGHT_CENTER,
                     format!(
                         "{} · {}",
-                        self.config.astryx_theme.label().replace("Astryx ", ""),
+                        self.config.astryx_theme.label().replace("Manticore ", ""),
                         self.config.weather_scene.label()
                     ),
                     FontId::proportional(8.5),
@@ -4520,7 +4520,7 @@ impl AstryxTvApp {
                         this.config.onboarding_done = true;
                         this.save_config();
                         this.modal = ActiveModal::None;
-                        this.show_toast("Welcome to Astryx Rust Launcher!");
+                        this.show_toast("Welcome to Manticore Rust Launcher!");
                     }
                 };
 
@@ -4533,7 +4533,7 @@ impl AstryxTvApp {
 
                 self.draw_modal_shell(
                     ctx,
-                    "Welcome to Astryx Rust Launcher",
+                    "Welcome to Manticore Rust Launcher",
                     820.0,
                     475.0,
                     |this, ui, ctx| {
@@ -4853,7 +4853,7 @@ impl AstryxTvApp {
                         p.text(
                             cta_rect.center(),
                             Align2::CENTER_CENTER,
-                            "Start Astryx Launcher  ›",
+                            "Start Manticore Launcher  ›",
                             FontId::proportional(15.5),
                             if cta_focused {
                                 Color32::from_rgb(10, 14, 24)
@@ -5261,7 +5261,7 @@ impl AstryxTvApp {
                             ACCENT_PRESETS[this.config.accent_idx % ACCENT_PRESETS.len()].0;
 
                         let rows: [(&str, String, bool); 9] = [
-                            ("Astryx Theme", this.config.astryx_theme.label().to_string(), true),
+                            ("Manticore Theme", this.config.astryx_theme.label().to_string(), true),
                             ("Live Wallpaper", this.config.weather_scene.label().to_string(), true),
                             ("Accent Color", accent_name.to_string(), true),
                             ("60fps Focus Anim", this.config.focus_anim.label().to_string(), true),
@@ -5556,7 +5556,7 @@ impl AstryxTvApp {
                         SettingRow {
                             label: "Theme & Glass",
                             desc: "Customize surface tint, 4K live weather or shader wallpaper, accent hue, and frosted glass blur.",
-                            val: self.config.astryx_theme.label().replace("Astryx ", ""),
+                            val: self.config.astryx_theme.label().replace("Manticore ", ""),
                             is_on: true,
                             icon_id: 201,
                             kind: 2,
@@ -5579,7 +5579,7 @@ impl AstryxTvApp {
                         },
                         SettingRow {
                             label: "Ambient Clock Timer",
-                            desc: "Idle timeout before Astryx dims the home grid into the static centered screensaver.",
+                            desc: "Idle timeout before Manticore dims the home grid into the static centered screensaver.",
                             val: match self.config.ambient_timeout_secs {
                                 0 => "OFF".to_string(),
                                 60 => "1 min".to_string(),
@@ -5766,7 +5766,7 @@ impl AstryxTvApp {
                         },
                         SettingRow {
                             label: "Auto-Clear RAM on Home",
-                            desc: "Automatically trim idle background processes whenever you return to Astryx Home.",
+                            desc: "Automatically trim idle background processes whenever you return to Manticore Home.",
                             val: if self.config.auto_clear_ram_on_home { "ON" } else { "OFF" }.to_string(),
                             is_on: self.config.auto_clear_ram_on_home,
                             icon_id: 101,
@@ -5785,7 +5785,7 @@ impl AstryxTvApp {
                     _ => vec![
                         SettingRow {
                             label: "Startup Options",
-                            desc: "Choose whether booting stays on Astryx Home, launches an app, or switches HDMI input.",
+                            desc: "Choose whether booting stays on Manticore Home, launches an app, or switches HDMI input.",
                             val: self.config.startup_mode.label().to_string(),
                             is_on: self.config.startup_mode != StartupMode::Home,
                             icon_id: 100,
@@ -5793,7 +5793,7 @@ impl AstryxTvApp {
                         },
                         SettingRow {
                             label: "Default Home Launcher",
-                            desc: "Open Android TV Home App picker to verify or set Astryx as your default launcher.",
+                            desc: "Open Android TV Home App picker to verify or set Manticore as your default launcher.",
                             val: if self.is_default_home {
                                 "Active".to_string()
                             } else {
@@ -5849,7 +5849,7 @@ impl AstryxTvApp {
                         },
                         SettingRow {
                             label: "Backup & Restore",
-                            desc: "Export or import your full Astryx launcher configuration as a portable JSON snapshot.",
+                            desc: "Export or import your full Manticore launcher configuration as a portable JSON snapshot.",
                             val: "JSON".to_string(),
                             is_on: false,
                             icon_id: 102,
@@ -5857,7 +5857,7 @@ impl AstryxTvApp {
                         },
                         SettingRow {
                             label: "App Updates",
-                            desc: "Check GitHub Releases for newer Astryx Rust Launcher builds and install OTA.",
+                            desc: "Check GitHub Releases for newer Manticore Rust Launcher builds and install OTA.",
                             val: match &self.updater_state {
                                 UpdaterState::Available(r) => format!("v{} NEW", r.version),
                                 UpdaterState::Downloading { .. } => "Downloading".to_string(),
@@ -6060,7 +6060,7 @@ impl AstryxTvApp {
                                             |ui| {
                                                 // Brand mark
                                                 ui.label(
-                                                    RichText::new("ASTRYX")
+                                                    RichText::new("MANTICORE")
                                                         .font(FontId::proportional(13.5))
                                                         .strong()
                                                         .color(Color32::WHITE),
@@ -7726,7 +7726,7 @@ impl AstryxTvApp {
                                     ui.add_space(6.0);
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            RichText::new("Astryx Rust Launcher")
+                                            RichText::new("Manticore Rust Launcher")
                                                 .font(FontId::proportional(15.0))
                                                 .strong()
                                                 .color(Color32::WHITE),
@@ -8004,7 +8004,7 @@ impl AstryxTvApp {
                                             ui.add_space(6.0);
                                             ui.label(
                                                 RichText::new(
-                                                    "Enable 'Install unknown apps' for Astryx Rust Launcher in Android TV Settings, then press 'Install Update'.",
+                                                    "Enable 'Install unknown apps' for Manticore Rust Launcher in Android TV Settings, then press 'Install Update'.",
                                                 )
                                                 .font(FontId::proportional(12.0))
                                                 .color(Color32::from_rgb(210, 222, 240)),
@@ -8423,7 +8423,7 @@ impl AstryxTvApp {
 
                 self.draw_modal_shell(
                     ctx,
-                    "Buy Me a Coffee  ·  Support Astryx",
+                    "Buy Me a Coffee  ·  Support Manticore",
                     640.0,
                     365.0,
                     |this, ui, _ctx| {
@@ -8499,7 +8499,7 @@ impl AstryxTvApp {
                                 ui.add_space(8.0);
                                 ui.label(
                                     RichText::new(
-                                        "Enjoying Astryx Rust Launcher? Scan the QR code with your phone camera to support updates and new features via Buy Me a Coffee.",
+                                        "Enjoying Manticore Rust Launcher? Scan the QR code with your phone camera to support updates and new features via Buy Me a Coffee.",
                                     )
                                     .font(FontId::proportional(12.5))
                                     .color(Color32::from_rgb(200, 214, 236)),
@@ -9010,7 +9010,7 @@ impl AstryxTvApp {
                                 999,
                             ),
                             (
-                                "Astryx Launcher Settings",
+                                "Manticore Launcher Settings",
                                 "Layout, themes, weather, apps & updates",
                                 0,
                             ),
@@ -9418,7 +9418,7 @@ impl AstryxTvApp {
                                 ui.add_space(8.0);
 
                                 // 2. Google Cast LAN Discovery Card
-                                let gc_badge_txt = if cast_pb.active && cast_pb.source == "Astryx Cast" {
+                                let gc_badge_txt = if cast_pb.active && cast_pb.source == "Manticore Cast" {
                                     "CASTING"
                                 } else if cast_env.google_cast_installed {
                                     "READY"
@@ -9945,7 +9945,7 @@ impl AstryxTvApp {
                         let accent = this.config.accent();
                         ui.label(
                             RichText::new(
-                                "Choose what Astryx opens automatically when your TV boots up. Press BACK during the startup countdown to stay on Home.",
+                                "Choose what Manticore opens automatically when your TV boots up. Press BACK during the startup countdown to stay on Home.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(Color32::from_rgb(185, 202, 226)),
@@ -10784,7 +10784,7 @@ impl AstryxTvApp {
 
                     // Center Column: Clock + 30-segment Seconds Bar + Date
                     let cc = rect.center();
-                    p.text(cc + Vec2::new(0.0, -64.0), Align2::CENTER_CENTER, "ASTRYX TELEMETRY", FontId::proportional(10.5), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215));
+                    p.text(cc + Vec2::new(0.0, -64.0), Align2::CENTER_CENTER, "MANTICORE TELEMETRY", FontId::proportional(10.5), Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 215));
                     p.text(cc + Vec2::new(0.0, -14.0), Align2::CENTER_CENTER, &time_str, FontId::proportional(60.0), Color32::WHITE);
                     let segs = 30usize;
                     let bar_w = 270.0_f32;

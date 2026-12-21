@@ -1299,7 +1299,7 @@ class RustLauncherActivity : NativeActivity() {
                 } catch (_: Throwable) {
                 }
 
-                val cleanName = deviceName.trim().ifEmpty { "Astryx TV" }.take(48)
+                val cleanName = deviceName.trim().ifEmpty { "Manticore TV" }.take(48)
                 val cleanId = deviceId.trim().ifEmpty { rustGetAirPlayDeviceId() }
 
                 // Advertise strictly _raop._tcp. (Classic AirPlay 1 unencrypted PCM Audio)

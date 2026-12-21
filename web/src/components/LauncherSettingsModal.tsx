@@ -76,7 +76,7 @@ export const LauncherSettingsModal: React.FC<Props> = ({
           <div className="tv-modal-title-row">
             <Sliders size={20} />
             <Heading level={2}>Launcher Settings</Heading>
-            <Badge label="Astryx TV" variant="info" />
+            <Badge label="Manticore TV" variant="info" />
           </div>
           <button
             type="button"

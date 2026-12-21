@@ -280,7 +280,7 @@ class FpsOverlayService : Service() {
             }
             nm.createNotificationChannel(ch)
             val notif = Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("Astryx HUD Overlay")
+                .setContentTitle("Manticore HUD Overlay")
                 .setContentText("Live performance pill active")
                 .setSmallIcon(android.R.drawable.ic_menu_info_details)
                 .setOngoing(true)

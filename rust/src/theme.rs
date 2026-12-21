@@ -15,10 +15,10 @@ impl AstryxThemeId {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Gothic => "Astryx Gothic",
-            Self::Neutral => "Astryx Neutral",
-            Self::Y2k => "Astryx Y2K",
-            Self::Matcha => "Astryx Matcha",
+            Self::Gothic => "Manticore Gothic",
+            Self::Neutral => "Manticore Neutral",
+            Self::Y2k => "Manticore Y2K",
+            Self::Matcha => "Manticore Matcha",
         }
     }
 
@@ -162,7 +162,7 @@ pub const WEATHER_CITY_PRESETS: [(&str, f64, f64); 7] = [
 ];
 
 pub const AIRPLAY_NAME_PRESETS: [&str; 5] = [
-    "Astryx TV",
+    "Manticore TV",
     "Living Room TV",
     "Google Streamer",
     "Cinema Room",
@@ -361,7 +361,7 @@ fn default_startup_delay() -> u8 {
 }
 
 fn default_airplay_name() -> String {
-    "Astryx TV".to_string()
+    "Manticore TV".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

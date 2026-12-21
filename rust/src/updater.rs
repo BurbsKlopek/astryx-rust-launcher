@@ -5,9 +5,9 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const GITHUB_REPO: &str = "BurbsKlopek/astryx-rust-launcher";
+pub const GITHUB_REPO: &str = "BurbsKlopek/manticore-rust-launcher";
 const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/BurbsKlopek/astryx-rust-launcher/releases/latest";
+    "https://api.github.com/repos/BurbsKlopek/manticore-rust-launcher/releases/latest";
 const MAX_APK_BYTES: u64 = 120 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -238,7 +238,7 @@ pub fn check_for_update(current_version: &str) -> UpdateCheckOutcome {
 
     let resp = match agent
         .get(RELEASES_API_URL)
-        .set("User-Agent", &format!("Astryx-Rust-Launcher/{current_version}"))
+        .set("User-Agent", &format!("Manticore-Rust-Launcher/{current_version}"))
         .set("Accept", "application/vnd.github+json")
         .call()
     {
@@ -314,7 +314,7 @@ pub fn check_for_update(current_version: &str) -> UpdateCheckOutcome {
     let title = gh
         .name
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Astryx Rust Launcher {tag}"));
+        .unwrap_or_else(|| format!("Manticore Rust Launcher {tag}"));
 
     let notes = gh
         .body
@@ -408,7 +408,7 @@ where
         }
         let r = agent
             .get(&cur_url)
-            .set("User-Agent", "Astryx-Rust-Launcher-Updater/1.0")
+            .set("User-Agent", "Manticore-Rust-Launcher-Updater/1.0")
             .call()
             .map_err(|e| format!("Download failed: {e}"))?;
         if matches!(r.status(), 301 | 302 | 303 | 307 | 308) {

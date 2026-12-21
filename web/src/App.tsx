@@ -761,7 +761,7 @@ export default function App() {
               const ok = androidBridge.openHomeLauncherSettings();
               showToast(
                 ok
-                  ? 'Choose Astryx TV as your default Home app'
+                  ? 'Choose Manticore TV as your default Home app'
                   : 'Open TV Settings → Apps → Default Apps',
               );
             }}

@@ -1,4 +1,4 @@
-# Astryx Rust Launcher
+# Manticore Rust Launcher
 
 A **Pure Native Rust** Android TV launcher powered by OpenGL ES (`eframe` / `egui` / `glow` + `android-activity`) with zero WebView overhead, built for 4K 60fps TVs.
 
@@ -21,6 +21,6 @@ A **Pure Native Rust** Android TV launcher powered by OpenGL ES (`eframe` / `egu
 - `web/` & `android/` — Original WebView prototype (kept for reference).
 
 ## Support
-If you enjoy Astryx Rust Launcher and want to support ongoing updates and new features:
+If you enjoy Manticore Rust Launcher and want to support ongoing updates and new features:
 
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-burbsklopek-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=000000)](https://buymeacoffee.com/burbsklopek)

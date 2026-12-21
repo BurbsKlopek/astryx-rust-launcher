@@ -138,7 +138,7 @@ export function buildLauncherMessages(input: LauncherMessageInput): any[] {
   components.push({
     id: 'status_bar',
     component: 'TvStatusBar',
-    brandTitle: 'Astryx TV',
+    brandTitle: 'Manticore TV',
     deviceLabel: { '@path': '/system/deviceModel' },
     ...(!launcherSettings.showHero
       ? {
@@ -350,7 +350,7 @@ export const SAMPLE_AGENT_SURFACE_JSON = JSON.stringify(
             component: 'TvWidgetCard',
             title: 'Ambient Glass',
             value: 'Customise',
-            subtitle: 'Switch Astryx themes, blur & gradients',
+            subtitle: 'Switch Manticore themes, blur & gradients',
             badge: 'Theme',
             icon: 'zap',
             accent: '#f43f5e',
